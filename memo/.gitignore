@@ -1,0 +1,39 @@
+# 环境变量与本地配置
+.env
+.env.*
+!.env.example
+
+# Python 缓存与构建产物
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+ENV/
+
+# 测试与类型检查缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Jupyter / 本地临时文件
+.ipynb_checkpoints/
+*.log
+*.tmp
+*.swp
+.DS_Store
+
+# IDE 配置
+.idea/
+.vscode/
