@@ -1,0 +1,208 @@
+"""memo MCP Server 的工具契约、上下文生命周期和真实 stdio 协议测试。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from app.adapters.host_adapter import HostTurnContext
+from app.adapters.mcp_server import MemoMCPRuntime, create_mcp_server
+from app.memo.kernel import CaptureRecord
+
+
+@dataclass
+class _Hit:
+    doc_type: str = "memory"
+    sql_id: int = 1
+    event_id: str | None = None
+    user_id: str = "u1"
+    session_id: str | None = "s1"
+    chunk_index: int = 0
+    role: str | None = None
+    score: float = 0.9
+    content_hash: str = "hash"
+
+
+def _recall_result() -> SimpleNamespace:
+    return SimpleNamespace(
+        recall_route="fact_query",
+        recall_quality="strong",
+        used_fallback=False,
+        covered_topics=["memo"],
+        dropped_memory_ids=[],
+        dropped_summary_event_ids=[],
+        dropped_raw_chunk_keys=[],
+        recalled_memories=[
+            SimpleNamespace(
+                id=1,
+                session_id="s1",
+                user_id="u1",
+                memory_type="fact",
+                content="memo",
+                scene_hint=None,
+                scene_reason=None,
+                priority=80,
+                source_refs={},
+            )
+        ],
+        recalled_scenarios=[],
+        recalled_persona=None,
+        recalled_summaries=[],
+        recalled_conversations=[],
+        recalled_summary_event_ids=[],
+        recalled_memory_ids=[1],
+        recalled_scenario_ids=[],
+        recalled_persona_ids=[],
+        recalled_conversation_ids=[],
+        vector_hits=[_Hit()],
+        summary_vector_hits=[],
+        raw_vector_hits=[],
+        keyword_hits=[],
+        fused_hits=[_Hit()],
+        memory_context_text="memo",
+        persona_context_text="",
+        scenario_context_text="",
+        summary_context_text="",
+        task_context_text="",
+        task_context_refs=[],
+        raw_chunk_context_text="",
+        conversation_context_text="",
+        stable_context_text="",
+        model_input="[memory] memo\n[user] hello",
+        recall_trace={"decision_summary": {}},
+        recall_trace_path=None,
+    )
+
+
+class _HostAdapter:
+    def __init__(self, *, fail_after: bool = False) -> None:
+        self.memo_service = SimpleNamespace()
+        self.fail_after = fail_after
+        self.calls: list[tuple[str, dict]] = []
+
+    async def before_model_call(self, **kwargs):
+        self.calls.append(("before", kwargs))
+        return HostTurnContext(
+            session_id=kwargs["session_id"],
+            user_id=kwargs["user_id"],
+            user_input=kwargs["user_input"],
+            turn_id=kwargs.get("turn_id") or "turn-1",
+            run_id="run-1",
+            model_input="[memory] memo\n[user] hello",
+            recall_result=_recall_result(),
+            user_record=CaptureRecord(event=SimpleNamespace(id=1, event_id="evt-1", event_type="user_message", status="done")),
+        )
+
+    async def after_model_call(self, **kwargs):
+        self.calls.append(("after", kwargs))
+        if self.fail_after:
+            raise RuntimeError("capture failed")
+        return CaptureRecord(
+            event=SimpleNamespace(id=2, event_id="evt-2", event_type="assistant_message", status="done"),
+            conversation=SimpleNamespace(id=22),
+            extract_job_id="job-1",
+        )
+
+
+class _OpsService:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def memory_search(self, **kwargs):
+        self.calls.append(("memory_search", kwargs))
+        return {"tool": "memo_memory_search", "items": []}
+
+    async def conversation_search(self, **kwargs):
+        self.calls.append(("conversation_search", kwargs))
+        return {"tool": "memo_conversation_search", "items": []}
+
+    async def drill_down_memory(self, **kwargs):
+        self.calls.append(("drill_down_memory", kwargs))
+        return {"tool": "memo_drill_down_memory", "found": False}
+
+
+@pytest.mark.asyncio
+async def test_mcp_runtime_keeps_context_until_after_turn_succeeds():
+    host = _HostAdapter()
+    runtime = MemoMCPRuntime(host_adapter=host, ops_service=_OpsService())
+
+    before = await runtime.before_turn(user_id="u1", session_id="s1", message="hello")
+    assert before["model_input"] == "[memory] memo\n[user] hello"
+    assert before["recalled_memory_ids"] == [1]
+    assert before["context_key"] in runtime.contexts
+
+    after = await runtime.after_turn(context_key=before["context_key"], assistant_output="world")
+    assert after["completed"] is True
+    assert after["extract_job_id"] == "job-1"
+    assert before["context_key"] not in runtime.contexts
+
+    with pytest.raises(ValueError, match="未知或已完成"):
+        await runtime.after_turn(context_key=before["context_key"], assistant_output="again")
+
+
+@pytest.mark.asyncio
+async def test_mcp_runtime_preserves_context_when_after_turn_fails():
+    host = _HostAdapter(fail_after=True)
+    runtime = MemoMCPRuntime(host_adapter=host, ops_service=_OpsService())
+    before = await runtime.before_turn(user_id="u1", session_id="s1", message="hello")
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        await runtime.after_turn(context_key=before["context_key"], assistant_output="world")
+    assert before["context_key"] in runtime.contexts
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_registers_only_five_v1_tools_and_maps_queries():
+    ops = _OpsService()
+    server = create_mcp_server(MemoMCPRuntime(host_adapter=_HostAdapter(), ops_service=ops))
+    tools = await server.list_tools()
+
+    assert {tool.name for tool in tools} == {
+        "memo_before_turn",
+        "memo_after_turn",
+        "memo_memory_search",
+        "memo_conversation_search",
+        "memo_drill_down_memory",
+    }
+    _, structured_result = await server.call_tool(
+        "memo_memory_search",
+        {"user_id": "u1", "session_id": "s1", "query": "memo", "limit": 2},
+    )
+    assert structured_result["tool"] == "memo_memory_search"
+    assert ops.calls == [("memory_search", {"user_id": "u1", "query": "memo", "session_id": "s1", "limit": 2})]
+
+
+@pytest.mark.asyncio
+async def test_real_stdio_protocol_lists_tools_and_returns_tool_error():
+    """必须经过子进程 stdio JSON-RPC，不能用 server.call_tool 代替。"""
+
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    project_root = Path(__file__).resolve().parents[1]
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "app.adapters.mcp_server"],
+        cwd=project_root,
+    )
+    async with stdio_client(parameters) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            assert {tool.name for tool in tools.tools} == {
+                "memo_before_turn",
+                "memo_after_turn",
+                "memo_memory_search",
+                "memo_conversation_search",
+                "memo_drill_down_memory",
+            }
+            result = await session.call_tool(
+                "memo_after_turn",
+                {"context_key": "missing", "assistant_output": "hello"},
+            )
+            assert result.isError is True
+            assert "未知或已完成" in "\n".join(getattr(item, "text", "") for item in result.content)

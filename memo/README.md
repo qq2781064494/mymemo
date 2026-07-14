@@ -1,19 +1,26 @@
 # memo
 
-`memo` 现在的主形态是一个 **LangGraph 可观察演示项目**：
+`memo` 现在的主形态是一个 **上下文记忆内核 + LangGraph 可观察 Demo**。
 
 - 库核心负责 `capture / recall / extract_l1 / build_l2 / persona`
 - `demo/` 提供 Streamlit 本地观察台
 - 页面里可以直接跑真实对话，并实时看记忆命中、最终注入文本、后台任务和数据库快照
 
+当前对齐 `TencentDB-Agent-Memory` 时只关注主要能力：`L0/L1/L2/L3` 分层、L2 场景演化、分层 recall + drill-down、渐进式 pipeline、白盒投影。  
+gateway、cleanup、diagnostic export、runbook 这类能力只是辅助工具，不是当前主线。
+
 ## 当前主结构
 
 - `app/memo`
-  - 记忆业务核心与 LangGraph 节点
+  - 记忆业务核心：L0 capture、L1/L2/L3 沉淀、recall、pipeline
+- `app/adapters`
+  - LangGraph / host 等外部接入适配层，只调用 memo，不定义记忆语义
+- `app/ops`
+  - CLI、生命周期、诊断与回滚等边缘运维能力
 - `app/db`
   - SQLAlchemy 模型、session、迁移基座
 - `app/integrations`
-  - LLM / Redis / RQ 等集成层
+  - LLM / Embedding / Milvus / Redis / RQ 等集成层
 - `app/workers`
   - RQ worker 与后台任务
 - `demo`
@@ -23,12 +30,12 @@
 - `alembic`
   - 数据库迁移
 
-以下目录不再作为主路径维护说明：
+## 设计与路线图
 
-- `app/api`
-- `app/schemas`
-
-它们可以视为历史残留，不参与当前 demo 主链。
+- [CAPTURE_DESIGN.md](CAPTURE_DESIGN.md)：说明 event-first capture、附件真源、幂等和审计边界。
+- [RETRIEVAL_DESIGN.md](RETRIEVAL_DESIGN.md)：说明 recall 路由、混合检索、SQL 回表和分层注入。
+- [TENCENTDB_ALIGNMENT_TARGETS.md](TENCENTDB_ALIGNMENT_TARGETS.md)：只记录当前项目要复刻的 Tencent 主功能，不把所有小工具都列成目标。
+- [OPERATIONS_RUNBOOK.md](OPERATIONS_RUNBOOK.md)：可选排障资料，不属于当前记忆主链。
 
 ## 快速开始
 
@@ -60,12 +67,119 @@ python -m app.workers.worker
 streamlit run demo/streamlit_app.py
 ```
 
+## 外部 LangGraph 项目接入示例
+
+如果你不想用 Streamlit，只想在自己的 LangGraph agent 里接入 memo，可以看：
+
+- `examples/external_langgraph_agent.py`
+
+它展示了最小链路：
+
+```text
+LangGraphMemoAdapter.before_model_state()
+-> 外部 agent 自己的 model 节点
+-> adapter.build_capture_node()
+-> adapter.build_extract_node()
+```
+
+直接运行示例：
+
+```bash
+python examples/external_langgraph_agent.py --user-id demo-user --message "你记得我的协作偏好吗？"
+```
+
+这条示例链路不依赖 `demo/streamlit_app.py`，用于证明 `memo` 可以作为外部 Python / LangGraph 项目的记忆内核。
+
+`examples/host_adapter_gateway.py` 只是可选 sidecar 示例，不是当前主功能。
+
+## 本地 MCP 接入
+
+`memo` 提供一个本机 stdio MCP Server，让其他 Agent 不必 import Python 包也能使用记忆主链。
+
+安装依赖后可以直接启动：
+
+```bash
+memo-mcp
+# 或源码方式
+python -m app.adapters.mcp_server
+```
+
+首版只开放 5 个工具：
+
+- `memo_before_turn(user_id, session_id, message, turn_id?)`：模型调用前保存用户消息并执行 recall，返回 `context_key` 和 `model_input`。
+- `memo_after_turn(context_key, assistant_output)`：保存模型最终回答并完成本轮；成功后 `context_key` 失效。
+- `memo_memory_search(user_id, query, session_id?, limit=5)`：搜索 L1 长期记忆。
+- `memo_conversation_search(user_id, query, session_id?, limit=8)`：搜索 L0 原始对话证据。
+- `memo_drill_down_memory(user_id, memory_id)`：从 L1 记忆下钻到原始事件和附件证据。
+
+其他 Agent 的通用 stdio 配置示例：
+
+```json
+{
+  "mcpServers": {
+    "memo": {
+      "command": "/absolute/path/to/python",
+      "args": ["-m", "app.adapters.mcp_server"],
+      "cwd": "/absolute/path/to/memo"
+    }
+  }
+}
+```
+
+推荐调用顺序：
+
+```text
+memo_before_turn -> Agent 使用 model_input 调模型
+                 -> 可选 memory/conversation search + drill-down
+                 -> memo_after_turn
+```
+
+Streamlit Demo 侧栏的“memo 调用模式”可切换为 `MCP stdio`。该模式会启动真实 MCP 子进程，依次完成协议初始化、`list_tools`、生命周期调用和主动查询；右侧“LangGraph 状态”会展示工具参数、结果、耗时和协议错误。首版 MCP 模式不支持附件 capture，上传附件请使用 `Python 直连`。
+
+当前 MCP 只面向同机可信 Agent，没有网络监听和鉴权。远程部署前必须把 `user_id` 与认证身份绑定，不能继续信任模型传入的用户标识。
+
+## CLI 最小入口
+
+安装为包后可以直接用 `memo` 命令；本地源码运行也可以用 `python -m app.ops.cli`。
+
+当前最常用的是这些主链命令：
+
+```bash
+python -m app.ops.cli check
+python -m app.ops.cli config
+python -m app.ops.cli migrations
+python -m app.ops.cli worker
+python -m app.ops.cli pipeline-status --user-id demo-user --session-id demo-session
+python -m app.ops.cli recover --user-id demo-user --session-id demo-session
+python -m app.ops.cli pipeline-retry --user-id demo-user --session-id demo-session --stage l2
+python -m app.ops.cli pipeline-retry --user-id demo-user --session-id demo-session --stage l2 --execute
+python -m app.ops.cli persona-status --user-id demo-user
+python -m app.ops.cli scenario-rollback --user-id demo-user --session-id demo-session --snapshot-path /tmp/memo/snapshots/scenarios/demo-user/xxx.json
+python -m app.ops.cli persona-rollback --user-id demo-user --session-id demo-session --snapshot-path /tmp/memo/snapshots/personas/demo-user/xxx.json
+python -m app.ops.cli playback --user-id playback-user --session-id playback-session
+python -m app.ops.cli playback --user-id playback-user --session-id playback-session --execute
+```
+
+说明：
+
+- `config` 只输出脱敏配置摘要，API key 只显示是否已配置。
+- `migrations` 只检查 Alembic 当前版本和代码 head，不会自动执行迁移。
+- `pipeline-status` 只读展示当前 session 的 L1/L2/L3 checkpoint 和阶段状态，适合先判断卡在哪一层。
+- `recover` 默认只检查 shutdown flush / pipeline recovery 状态，不改任务；加 `--execute` 才会触发 active flush，加 `--wait` 可等待收口。
+- `pipeline-retry` 默认只预览指定 L1/L2/L3 阶段会入队什么任务；加 `--execute` 才会真正重试该阶段。
+- `persona-status` 只读展示当前 L3 persona、漂移信号和最近 review 状态。
+- `scenario-rollback` 默认只预览从 snapshot 恢复 L2 场景块的影响；加 `--execute` 才会覆盖当前场景块、重建投影并写入回滚审计事件。
+- `persona-rollback` 默认只预览从 snapshot 恢复 L3 persona 的影响；加 `--execute` 才会写入新的 active persona 版本并记录回滚审计事件。
+- `playback` 默认 dry-run 并写入质量历史；加 `--execute` 才会跑真实回放；`playback-history` 只读查看长期质量趋势。
+
+其他命令，例如 `export-diagnostic / cleanup / archive / reindex / runbook / preflight / host-contract`，先视为可选辅助能力；它们不是当前对齐 Tencent 的主要实现功能。
+
 ## 你会看到什么
 
 - 左侧聊天区
   - 真实 LangGraph 对话
   - LLM 流式输出
-  - 测试样例按钮
+  - 只读记忆测试问题库
 - 右侧观测区
   - LangGraph 当前 state
   - Recall 命中的 L1/L2/Persona

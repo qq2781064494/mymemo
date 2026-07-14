@@ -35,10 +35,12 @@ class Ext:
 def packb(obj: Any, *, default: Any | None = None, option: int | None = None) -> bytes:
     """使用 `pickle` 提供最小序列化能力，优先保证本地 Demo 可启动。"""
     try:
+        # 回退实现追求“先能跑起来”，不尝试模拟 ormsgpack 的全部高性能/严格语义。
         return pickle.dumps(obj)
     except Exception as exc:
         if default is not None:
             try:
+                # 保留 `default=` 钩子，兼容调用方把 dataclass / datetime 转成可序列化对象。
                 return pickle.dumps(default(obj))
             except Exception as inner_exc:
                 raise MsgpackEncodeError(str(inner_exc)) from inner_exc
@@ -53,6 +55,7 @@ def unpackb(
 ) -> Any:
     """使用 `pickle` 回退解码；当前 Demo 不依赖 msgpack 扩展钩子的真实语义。"""
     try:
+        # ext_hook / option 在回退层里只是占位兼容，避免依赖方 import 或调用时崩溃。
         return pickle.loads(data)
     except Exception as exc:
         raise MsgpackDecodeError(str(exc)) from exc

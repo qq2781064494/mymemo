@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
+    # 允许从仓库根目录直接 `python scripts/check_services.py` 运行，而不要求先安装包。
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.core.config import get_settings
@@ -33,6 +34,7 @@ def check_mysql() -> CheckResult:
     """用同步数据库连接执行 SELECT 1，验证 MySQL 是否可用。"""
     settings = get_settings()
     try:
+        # pool_pre_ping 能让这类一次性脚本更早暴露“连接池里拿到坏连接”的问题。
         engine = create_engine(settings.database_url_sync, pool_pre_ping=True)
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
@@ -69,6 +71,7 @@ def _check_openai_compatible_api(name: str, base_url: str, api_key: str) -> Chec
     try:
         url = base_url.rstrip("/") + "/models"
         headers = {"Authorization": f"Bearer {api_key}"}
+        # 这里只探活，不发真实推理请求；/models 足够验证网关、鉴权和基础路由是否可用。
         with httpx.Client(timeout=10.0) as client:
             response = client.get(url, headers=headers)
         if response.status_code == 200:
@@ -103,6 +106,7 @@ def print_settings_summary() -> None:
     settings = get_settings()
     redis_host = urlparse(settings.REDIS_URL).hostname or "未知"
     redis_port = urlparse(settings.REDIS_URL).port or "未知"
+    # 先打印目标摘要，再跑检查，排障时能立刻发现是不是读错了 .env / 容器配置。
     print("当前检查目标：")
     print(f"  MySQL: {settings.database_url_sync}")
     print(f"  Redis: {redis_host}:{redis_port}")
@@ -115,6 +119,7 @@ def print_settings_summary() -> None:
 def main() -> int:
     """按顺序执行所有连通性检查，并输出汇总结果。"""
     print_settings_summary()
+    # 顺序基本按依赖从底到上：数据库/缓存/向量库先过，再测模型接口。
     checks = [
         check_mysql(),
         check_redis(),
@@ -127,6 +132,7 @@ def main() -> int:
     for result in checks:
         status = "成功" if result.ok else "失败"
         print(f"[{status}] {result.name}: {result.detail}")
+        # 最终只要有一项失败就返回非 0，方便 CI 或运维脚本把它当健康检查命令。
         if not result.ok:
             has_failure = True
 

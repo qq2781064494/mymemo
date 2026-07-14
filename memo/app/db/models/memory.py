@@ -19,10 +19,16 @@ class Memory(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    # session_id 允许为空，因为一些长期记忆在归档后会脱离单一会话继续长期存在。
     session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     user_id: Mapped[str] = mapped_column(String(128), nullable=False)
     memory_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    # content 是 L1 原子记忆表达，不要求保留对话口语形态，而强调可复用和可检索。
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # L1 阶段先给 atom 标一个“可能属于哪个长期场景”的提示，L2 会优先按它归并。
+    scene_hint: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    scene_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # priority/source_refs 共同决定这条记忆的保留价值和可追溯性。
     priority: Mapped[int] = mapped_column(Integer, nullable=False, server_default="50")
     source_refs: Mapped[dict[str, Any] | list[Any] | None] = mapped_column(JSON, nullable=True)
     embedding_status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="pending")

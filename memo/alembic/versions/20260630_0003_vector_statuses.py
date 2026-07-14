@@ -18,10 +18,13 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # 先允许 nullable，再批量回填默认状态，最后收紧为非空，避免老数据直接因
+    # 新列约束失败。
     op.add_column("conversations", sa.Column("embedding_status", sa.String(length=32), nullable=True))
     op.execute("UPDATE conversations SET embedding_status = 'pending' WHERE embedding_status IS NULL")
     op.alter_column("conversations", "embedding_status", existing_type=sa.String(length=32), nullable=False)
 
+    # scenarios/personas 采用同样三步法，保证三类向量化实体的状态字段语义一致。
     op.add_column("scenarios", sa.Column("embedding_status", sa.String(length=32), nullable=True))
     op.execute("UPDATE scenarios SET embedding_status = 'pending' WHERE embedding_status IS NULL")
     op.alter_column("scenarios", "embedding_status", existing_type=sa.String(length=32), nullable=False)
@@ -32,6 +35,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # 回滚顺序与 upgrade 相反，先删最上层 persona，再删 scenario / conversation，
+    # 方便和业务分层的心智保持一致。
     op.drop_column("personas", "embedding_status")
     op.drop_column("scenarios", "embedding_status")
     op.drop_column("conversations", "embedding_status")

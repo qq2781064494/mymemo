@@ -19,9 +19,14 @@ engine = create_async_engine(
     poolclass=NullPool,
 )
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+# `expire_on_commit=False` 让提交后的 ORM 对象还能继续读取字段，
+# 这样 service/worker 在一次事务后做日志、trace 和返回值拼装时更稳定。
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     """按请求/调用粒度提供一个异步数据库会话。"""
     async with AsyncSessionLocal() as session:
+        # 这里按调用粒度新建 session，而不是复用全局 session，
+        # 避免不同异步任务之间把事务状态和连接生命周期混在一起。
+        # 函数只负责提供 session，不隐式 commit/rollback；提交边界由上层业务显式决定。
         yield session

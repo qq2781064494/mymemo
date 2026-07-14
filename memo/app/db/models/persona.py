@@ -20,8 +20,11 @@ class Persona(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    # persona 采用版本化而不是原地覆盖，方便 diff、review、rollback 和审计导出。
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    # content 是当前稳定画像文本；它来自场景归纳，而不是直接拼接原始消息。
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # source_scenario_ids 保留画像证据链，后续可以解释“这段 persona 是由哪些场景支撑的”。
     source_scenario_ids: Mapped[list[int] | dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="active")
     embedding_status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="pending")

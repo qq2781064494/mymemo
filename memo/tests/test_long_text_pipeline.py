@@ -55,6 +55,7 @@ async def test_summarize_event_by_id_uses_rolling_summary(monkeypatch):
             class _Completions:
                 async def create(self, *, model, temperature, messages):
                     user_content = messages[-1]["content"]
+                    # 记录每轮送进模型的内容，后面用来证明确实走了滚动多轮摘要。
                     calls.append(user_content)
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=f"summary-{len(calls)}"))])
 
@@ -72,6 +73,7 @@ async def test_summarize_event_by_id_uses_rolling_summary(monkeypatch):
 
     result = await summarize_event_by_id(session=None, event_id=1)
 
+    # 超长文本应该拆成多轮，最终 summary_text 取最后一轮滚动汇总结果。
     assert result["status"] == "done"
     assert result["summary_rounds"] >= 3
     assert event.summary_text == f"summary-{len(calls)}"
@@ -88,6 +90,7 @@ def test_build_vector_documents_for_event_and_summary():
     chunk_documents = build_vector_documents_for_event(event, embedding_model="pending")
     summary_document = build_vector_document_for_event_summary(event, embedding_model="pending")
 
+    # 同一事件会同时产出 raw chunk lane 和 summary lane，供 recall 分层使用。
     assert len(chunk_documents) >= 2
     assert all(document.doc_type == "conversation_chunk" for document in chunk_documents)
     assert all(document.event_id == "evt-1" for document in chunk_documents)
@@ -110,6 +113,7 @@ def test_get_long_text_summary_budget_snapshot(monkeypatch):
 
     budget = get_long_text_summary_budget_snapshot()
 
+    # 预算快照不是固定常量，而是根据当前 long_text_summary 模型配置动态推导。
     assert budget["model"] == "Qwen3.5-9B-MLX-4bit"
     assert budget["context_window"] == 16000
     assert budget["output_window"] == 2000

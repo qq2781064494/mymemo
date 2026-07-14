@@ -19,16 +19,22 @@ depends_on = None
 
 def upgrade() -> None:
     """把基础记忆表升级为分层长期记忆结构。"""
+    # 先给 conversations 补 user_id，并用已有 session_id 回填，避免历史数据因为新
+    # 约束直接不可用。
     op.add_column("conversations", sa.Column("user_id", sa.String(length=128), nullable=True))
     op.execute("UPDATE conversations SET user_id = session_id WHERE user_id IS NULL")
     op.alter_column("conversations", "user_id", existing_type=sa.String(length=128), nullable=False)
     op.create_index("ix_conversations_user_id", "conversations", ["user_id"])
 
+    # memories 同样补 user_id；历史 session 为空时退化成 legacy-user，至少保证迁移
+    # 后每条旧记忆都有归属。
     op.add_column("memories", sa.Column("user_id", sa.String(length=128), nullable=True))
     op.execute("UPDATE memories SET user_id = COALESCE(session_id, 'legacy-user') WHERE user_id IS NULL")
     op.alter_column("memories", "user_id", existing_type=sa.String(length=128), nullable=False)
     op.create_index("ix_memories_user_id", "memories", ["user_id"])
 
+    # scenarios / personas / memo_pipeline_states 三张表一起引入，标志系统从单层
+    # memory 升级成 L1/L2/L3 + checkpoint 的分层结构。
     op.create_table(
         "scenarios",
         sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
@@ -79,6 +85,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """回滚分层长期记忆迁移。"""
+    # 先删 pipeline/scenario/persona 这些新增层，再移除旧表补上的 user_id 字段。
     op.drop_index("ix_memo_pipeline_states_session_id", table_name="memo_pipeline_states")
     op.drop_index("ix_memo_pipeline_states_user_id", table_name="memo_pipeline_states")
     op.drop_table("memo_pipeline_states")

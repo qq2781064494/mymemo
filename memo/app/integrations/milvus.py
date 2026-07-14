@@ -111,6 +111,8 @@ class MemoMilvusIndex:
             return
         connections.connect(alias="default", host=self._settings.MILVUS_HOST, port=self._settings.MILVUS_PORT)
         if has_collection(self._collection_name):
+            # collection 已存在时只复用，不重复建 schema/index，
+            # 避免每次 upsert 都做昂贵初始化。
             return
         fields = [
             FieldSchema(name="doc_id", dtype=DataType.VARCHAR, max_length=255, is_primary=True, auto_id=False),
@@ -133,6 +135,7 @@ class MemoMilvusIndex:
             field_name="vector",
             index_params={"index_type": self._settings.MILVUS_INDEX_TYPE, "metric_type": self._settings.MILVUS_METRIC_TYPE},
         )
+        # 建完索引后立即 load，确保后续 upsert/search 能在同一进程里直接使用。
         collection.load()
 
     def _get_collection(self) -> Collection | None:
@@ -168,6 +171,7 @@ class MemoMilvusIndex:
                 }
             )
         if not self._milvus_available:
+            # 本地无 Milvus 时退回内存实现，保证开发/测试环境仍能走通召回主链。
             self._fallback_store.upsert(rows)
             return
         self._ensure_collection(dim)
@@ -199,6 +203,8 @@ class MemoMilvusIndex:
         if not vector:
             return []
         if not self._milvus_available:
+            # fallback store 不做真实向量相似度，只提供“有过滤条件的最近写入结果”，
+            # 主要服务测试和无 Milvus 的本地环境。
             raw_hits = self._fallback_store.search(
                 vector,
                 doc_types=doc_types,
@@ -216,6 +222,7 @@ class MemoMilvusIndex:
             filters.append(f'user_id == "{user_id}"')
         if session_id:
             filters.append(f'session_id == "{session_id}"')
+        # filter_expr 只负责用户/会话/类型裁剪；真正的相似度排序仍由 Milvus ANN 搜索给出。
         filter_expr = " and ".join(filters) if filters else ""
         results = client.search(
             collection_name=self._collection_name,
@@ -317,6 +324,8 @@ def _limit_hits_by_type(
             continue
         grouped[hit.doc_type].append(hit)
     ordered: list[VectorSearchHit] = []
+    # 输出顺序固定为 persona -> scenario -> memory -> summary -> raw，
+    # 这样 recall 主链和诊断输出都能保持稳定层优先的阅读顺序。
     for doc_type in ("persona", "scenario", "memory", "conversation_summary", "conversation_chunk"):
         ordered.extend(grouped.get(doc_type, []))
     return ordered

@@ -19,6 +19,8 @@ depends_on = None
 
 def upgrade() -> None:
     """创建第一版记忆系统所需的基础表和索引。"""
+    # conversations 是最早的会话真源表，先只保留 session / role / content 这些
+    # 最小字段，为后续 layered memory 演进打底。
     op.create_table(
         "conversations",
         sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
@@ -29,6 +31,8 @@ def upgrade() -> None:
     )
     op.create_index("ix_conversations_session_id", "conversations", ["session_id"])
 
+    # memories 从一开始就带 source_refs 与 embedding_status，说明系统初版已经把
+    # 记忆真源和向量化副本视为两层不同职责。
     op.create_table(
         "memories",
         sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
@@ -44,6 +48,7 @@ def upgrade() -> None:
     op.create_index("ix_memories_session_id", "memories", ["session_id"])
     op.create_index("ix_memories_memory_type", "memories", ["memory_type"])
 
+    # memo_tasks 是最早的异步任务账本，后续 worker / recover / lifecycle 都围绕它扩展。
     op.create_table(
         "memo_tasks",
         sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
@@ -58,6 +63,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """回滚首个迁移，删除初始化阶段创建的表和索引。"""
+    # 按“任务表 -> 记忆表 -> 会话表”的逆序回滚，和数据依赖方向保持一致。
     op.drop_table("memo_tasks")
     op.drop_index("ix_memories_memory_type", table_name="memories")
     op.drop_index("ix_memories_session_id", table_name="memories")

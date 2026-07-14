@@ -14,6 +14,8 @@ depends_on = None
 
 def upgrade() -> None:
     """创建 memory_events 表，并增强 conversations 兼容视图字段。"""
+    # memory_events 是新的 L0 真源表，后续 memory/scenario/persona 都应该能追溯回
+    # 这里，因此索引和去重键会比旧 conversations 更完整。
     op.create_table(
         "memory_events",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
@@ -51,6 +53,8 @@ def upgrade() -> None:
         unique=False,
     )
 
+    # conversations 暂时保留为兼容投影视图，所以补 event_id / turn_id，让旧查询
+    # 也能映射回新的事件真源。
     op.add_column("conversations", sa.Column("event_id", sa.String(length=128), nullable=True))
     op.add_column("conversations", sa.Column("turn_id", sa.String(length=128), nullable=True))
     op.create_index("ix_conversations_turn_id", "conversations", ["turn_id"], unique=False)
@@ -59,11 +63,13 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """回滚事件真源迁移。"""
+    # 先移除 conversations 上的兼容索引/列，再删 memory_events 主表，避免残留引用路径。
     op.drop_index("ix_conversations_event_id", table_name="conversations")
     op.drop_index("ix_conversations_turn_id", table_name="conversations")
     op.drop_column("conversations", "turn_id")
     op.drop_column("conversations", "event_id")
 
+    # 复合去重索引依赖多个业务列，先删索引再删表更容易定位回滚失败点。
     op.drop_index("ix_memory_events_dedupe_scope", table_name="memory_events")
     op.drop_index("ix_memory_events_request_id", table_name="memory_events")
     op.drop_index("ix_memory_events_created_at", table_name="memory_events")

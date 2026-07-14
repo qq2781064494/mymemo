@@ -82,6 +82,8 @@ def is_memory_more_complete(candidate: Any, current: Any) -> bool:
     current_topics = extract_memory_topics(current.content)
     candidate_keywords = extract_memory_keywords(candidate.content)
     current_keywords = extract_memory_keywords(current.content)
+    # 这里不只看文本长度，还同时看主题覆盖、关键词覆盖和优先级，
+    # 目的是让“信息更完整的那条”留下，而不是简单保留最长句子。
     candidate_score = (
         len(candidate_topics),
         len(candidate_keywords),
@@ -106,6 +108,7 @@ def are_memories_similar(
 ) -> bool:
     """按规则判断两条记忆是否属于同主题近义内容。"""
     if type_getter(left) != type_getter(right):
+        # memory_type 不同直接视为不同语义层，避免 preference/fact 被混成一条。
         return False
 
     left_content = normalize_memory_text(content_getter(left))
@@ -130,6 +133,8 @@ def are_memories_similar(
     if not left_keywords or not right_keywords:
         return False
     overlap = left_keywords & right_keywords
+    # 关键词重叠比是最后一道兜底近义判断：
+    # 既没命中完全相同文本，也没命中主题规则时，再靠词汇覆盖度判断。
     overlap_ratio = len(overlap) / max(1, min(len(left_keywords), len(right_keywords)))
     return overlap_ratio >= 0.6
 
@@ -137,18 +142,30 @@ def are_memories_similar(
 def merge_source_refs(items: Iterable[Any]) -> dict[str, Any]:
     """把多条记忆来源合并成一份稳定 source_refs。"""
     merged: dict[str, Any] = {}
-    message_ids: list[int] = []
+    list_fields: dict[str, list[Any]] = {
+        "message_ids": [],
+        "event_ids": [],
+        "attachment_ids": [],
+    }
     for item in items:
         source_refs = getattr(item, "source_refs", {}) or {}
         if not isinstance(source_refs, dict):
             continue
         for key, value in source_refs.items():
-            if key == "message_ids" and isinstance(value, list):
-                for message_id in value:
-                    if isinstance(message_id, int) and message_id not in message_ids:
-                        message_ids.append(message_id)
+            if key in list_fields and isinstance(value, list):
+                bucket = list_fields[key]
+                for member in value:
+                    if member not in bucket:
+                        bucket.append(member)
             elif key not in merged:
+                # 标量字段保留第一次出现的值，避免把 session_id/user_id 之类的稳定来源来回覆盖。
                 merged[key] = value
-    if message_ids:
-        merged["message_ids"] = sorted(message_ids)
+    for key, values in list_fields.items():
+        if not values:
+            continue
+        if key in {"message_ids", "event_ids"}:
+            # event/message id 保持排序，方便后续回表和测试断言稳定。
+            merged[key] = sorted(value for value in values if isinstance(value, int))
+        else:
+            merged[key] = values
     return merged
