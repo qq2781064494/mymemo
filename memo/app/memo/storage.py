@@ -22,6 +22,7 @@ import json
 from typing import Any
 
 from sqlalchemy import desc, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.attachment import Attachment
@@ -77,6 +78,7 @@ async def get_memory_event_by_id(session: AsyncSession, event_id: int) -> Memory
 async def find_memory_event_by_dedupe_key(
     session: AsyncSession,
     *,
+    user_id: str,
     session_id: str,
     turn_id: str | None,
     event_type: str,
@@ -87,10 +89,33 @@ async def find_memory_event_by_dedupe_key(
         return None
     result = await session.execute(
         select(MemoryEvent).where(
+            MemoryEvent.user_id == user_id,
             MemoryEvent.session_id == session_id,
             MemoryEvent.turn_id == turn_id,
             MemoryEvent.event_type == event_type,
             MemoryEvent.dedupe_key == dedupe_key,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def find_memory_event_by_request_id(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    session_id: str,
+    event_type: str,
+    request_id: str | None,
+) -> MemoryEvent | None:
+    """按外部请求 id 查找重复事件。"""
+    if not request_id:
+        return None
+    result = await session.execute(
+        select(MemoryEvent).where(
+            MemoryEvent.user_id == user_id,
+            MemoryEvent.session_id == session_id,
+            MemoryEvent.event_type == event_type,
+            MemoryEvent.request_id == request_id,
         )
     )
     return result.scalar_one_or_none()
@@ -123,8 +148,20 @@ async def create_memory_event(
         # event_id 是最强幂等键：同一次事件重放时直接返回旧记录，避免重复插入真源。
         return existing
 
+    requested = await find_memory_event_by_request_id(
+        session,
+        user_id=user_id,
+        session_id=session_id,
+        event_type=event_type,
+        request_id=request_id,
+    )
+    if requested is not None:
+        # request_id 表示外部宿主的同一次请求；重试时应返回同一条事件。
+        return requested
+
     deduped = await find_memory_event_by_dedupe_key(
         session,
+        user_id=user_id,
         session_id=session_id,
         turn_id=turn_id,
         event_type=event_type,
@@ -157,7 +194,35 @@ async def create_memory_event(
         dedupe_key=dedupe_key,
     )
     session.add(event)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError:
+        # 并发重复提交可能同时通过上面的应用层查询；唯一索引兜底后，
+        # 回滚当前事务并按同一优先级回查已有事件，让调用方得到幂等结果。
+        await session.rollback()
+        existing = await get_memory_event_by_event_id(session, event_id)
+        if existing is not None:
+            return existing
+        requested = await find_memory_event_by_request_id(
+            session,
+            user_id=user_id,
+            session_id=session_id,
+            event_type=event_type,
+            request_id=request_id,
+        )
+        if requested is not None:
+            return requested
+        deduped = await find_memory_event_by_dedupe_key(
+            session,
+            user_id=user_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            event_type=event_type,
+            dedupe_key=dedupe_key,
+        )
+        if deduped is not None:
+            return deduped
+        raise
     await session.refresh(event)
     return event
 

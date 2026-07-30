@@ -115,6 +115,7 @@ class MemoService:
         run_id: str | None = None,
         request_id: str | None = None,
         dedupe_key: str | None = None,
+        event_id: str | None = None,
     ) -> CaptureRecord:
         """事件优先接口：捕获用户消息。"""
         record = await self.kernel.capture_user_message(
@@ -127,6 +128,7 @@ class MemoService:
             run_id=run_id,
             request_id=request_id,
             dedupe_key=dedupe_key,
+            event_id=event_id,
         )
         await self.enqueue_embed_event_chunks(record.event.id, session_id=session_id, user_id=user_id)
         if record.event.summary_status == "pending":
@@ -143,6 +145,7 @@ class MemoService:
         run_id: str | None = None,
         request_id: str | None = None,
         dedupe_key: str | None = None,
+        event_id: str | None = None,
         status: str = "done",
     ) -> CaptureRecord:
         """事件优先接口：捕获助手消息，并在完整 turn 结束后推进提取调度。"""
@@ -154,6 +157,7 @@ class MemoService:
             run_id=run_id,
             request_id=request_id,
             dedupe_key=dedupe_key,
+            event_id=event_id,
             status=status,
         )
         async with self._session_factory() as session:

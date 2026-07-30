@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from demo.debug_snapshot import list_chat_messages_for_session
 from demo.debug_snapshot import list_sessions_for_user
 from demo.langgraph_app import run_graph_turn_stream
 from demo.state import build_default_ids
+from demo.state import build_demo_turn_keys
 from demo.state import new_chat_message
 from demo.state import now_text
 from demo.state import trace_to_dict
@@ -47,7 +50,6 @@ def _ensure_page_state() -> None:
     st.session_state.setdefault("messages", [])
     st.session_state.setdefault("latest_trace", {})
     st.session_state.setdefault("last_graph_state", {})
-    st.session_state.setdefault("attachment_uploader_nonce", 0)
     st.session_state.setdefault("cleanup_preview", None)
     st.session_state.setdefault("reindex_preview", None)
     st.session_state.setdefault("reindex_result", None)
@@ -58,7 +60,6 @@ def _ensure_page_state() -> None:
     st.session_state.setdefault("pipeline_retry_result", None)
     st.session_state.setdefault("snapshot_rollback_result", None)
     st.session_state.setdefault("persona_review_result", None)
-    st.session_state.setdefault("memo_access_mode", "direct")
 
 
 def _reset_conversation() -> None:
@@ -70,7 +71,44 @@ def _reset_conversation() -> None:
     st.session_state.messages = []
     st.session_state.latest_trace = {}
     st.session_state.last_graph_state = {}
-    st.session_state.attachment_uploader_nonce += 1
+
+
+def _save_uploaded_attachments(
+    uploaded_files: list[Any], *, session_id: str, user_id: str
+) -> list[dict[str, Any]]:
+    """把上传附件写入 sandbox 并生成可回放的引用。
+
+    Streamable HTTP Demo 当前不把附件传给 MCP 工具，但保留这个公共 helper
+    兼容既有诊断/测试代码；后续开放附件工具时可以直接复用该契约。
+    """
+    if not uploaded_files:
+        return []
+    sandbox_root = ensure_sandbox() / "attachments" / user_id / session_id
+    sandbox_root.mkdir(parents=True, exist_ok=True)
+    refs: list[dict[str, Any]] = []
+    for uploaded in uploaded_files:
+        payload = uploaded.getvalue()
+        attachment_id = f"att-{uuid4().hex}"
+        target_path = sandbox_root / f"{attachment_id}-{uploaded.name}"
+        target_path.write_bytes(payload)
+        suffix = Path(uploaded.name).suffix.lower()
+        mime_type = str(getattr(uploaded, "type", "") or "")
+        refs.append(
+            {
+                "attachment_id": attachment_id,
+                "source": "streamlit_upload",
+                "user_id": user_id,
+                "session_id": session_id,
+                "file_name": uploaded.name,
+                "file_ext": suffix,
+                "mime_type": mime_type,
+                "file_size": len(payload),
+                "storage_path": str(target_path),
+                "content_hash": hashlib.sha256(payload).hexdigest(),
+                "attachment_type": "image" if mime_type.startswith("image/") else "document",
+            }
+        )
+    return refs
 
 
 def _load_session_messages(session_id: str) -> None:
@@ -177,41 +215,6 @@ def _render_projection_file_item(
         key=f"{key_prefix}-{path_text}",
     )
     st.code(str(item.get("preview") or ""), language=language)
-
-
-def _save_uploaded_attachments(uploaded_files: list[Any], *, session_id: str, user_id: str) -> list[dict[str, Any]]:
-    """把页面上传的附件写入 sandbox，并生成稳定的附件真源引用元信息。"""
-    if not uploaded_files:
-        return []
-
-    # 附件先按 user/session 分目录落到 sandbox，后续 capture 时再把这些 refs 写回事件真源。
-    sandbox_root = ensure_sandbox() / "attachments" / user_id / session_id
-    sandbox_root.mkdir(parents=True, exist_ok=True)
-    refs: list[dict[str, Any]] = []
-    for uploaded in uploaded_files:
-        payload = uploaded.getvalue()
-        attachment_id = f"att-{uuid4().hex}"
-        target_path = sandbox_root / f"{attachment_id}-{uploaded.name}"
-        target_path.write_bytes(payload)
-        suffix = Path(uploaded.name).suffix.lower()
-        mime_type = str(getattr(uploaded, "type", "") or "")
-        attachment_type = "image" if mime_type.startswith("image/") else "document"
-        refs.append(
-            {
-                "attachment_id": attachment_id,
-                "source": "streamlit_upload",
-                "user_id": user_id,
-                "session_id": session_id,
-                "file_name": uploaded.name,
-                "file_ext": suffix,
-                "mime_type": mime_type,
-                "file_size": len(payload),
-                "storage_path": str(target_path),
-                "content_hash": hashlib.sha256(payload).hexdigest(),
-                "attachment_type": attachment_type,
-            }
-        )
-    return refs
 
 
 def _render_session_list(sidebar: Any) -> None:
@@ -394,6 +397,90 @@ def _build_l3_persona_cards(task_recovery_summary: dict[str, Any]) -> list[dict[
             "help": latest.get("checkpoint_skip_reason") or "本次 L3 checkpoint 是否推进。",
         },
     ]
+
+
+def _render_metric_strip(cards: list[dict[str, Any]]) -> None:
+    """渲染适合窄侧栏的指标条，避免 st.metric 多列挤压后只剩省略号。"""
+
+    if not cards:
+        return
+    card_html = []
+    for card in cards:
+        label = html.escape(str(card.get("label") or ""))
+        value = html.escape(str(card.get("value") or ""))
+        help_text = html.escape(str(card.get("help") or ""))
+        title_parts = [
+            str(card.get("label") or ""),
+            str(card.get("value") or ""),
+            str(card.get("help") or ""),
+        ]
+        title = html.escape("：".join(part for part in title_parts if part))
+        help_html = f'<div class="memo-metric-help">{help_text}</div>' if help_text else ""
+        card_html.append(
+            "\n".join(
+                [
+                    f'<div class="memo-metric-card" title="{title}">',
+                    f'<div class="memo-metric-label">{label}</div>',
+                    f'<div class="memo-metric-value">{value}</div>',
+                    help_html,
+                    "</div>",
+                ]
+            )
+        )
+    st.markdown(
+        "\n".join(
+            [
+                "<style>",
+                ".memo-metric-strip {",
+                "display: flex;",
+                "gap: 0.75rem;",
+                "overflow-x: auto;",
+                "padding: 0.1rem 0 0.7rem;",
+                "margin-bottom: 0.35rem;",
+                "scrollbar-gutter: stable;",
+                "}",
+                ".memo-metric-card {",
+                "flex: 0 0 9.5rem;",
+                "min-height: 5.5rem;",
+                "border: 1px solid rgba(49, 51, 63, 0.16);",
+                "border-radius: 0.5rem;",
+                "padding: 0.65rem 0.75rem;",
+                "background: rgba(250, 250, 252, 0.75);",
+                "}",
+                ".memo-metric-label {",
+                "color: rgba(49, 51, 63, 0.72);",
+                "font-size: 0.82rem;",
+                "font-weight: 600;",
+                "line-height: 1.25;",
+                "margin-bottom: 0.35rem;",
+                "overflow-wrap: anywhere;",
+                "}",
+                ".memo-metric-value {",
+                "color: rgb(49, 51, 63);",
+                "font-size: 1.25rem;",
+                "font-weight: 700;",
+                "line-height: 1.2;",
+                "overflow-wrap: anywhere;",
+                "word-break: break-word;",
+                "}",
+                ".memo-metric-help {",
+                "color: rgba(49, 51, 63, 0.58);",
+                "font-size: 0.74rem;",
+                "line-height: 1.25;",
+                "margin-top: 0.45rem;",
+                "display: -webkit-box;",
+                "-webkit-line-clamp: 2;",
+                "-webkit-box-orient: vertical;",
+                "overflow: hidden;",
+                "}",
+                "</style>",
+                '<div class="memo-metric-strip">',
+                "\n".join(card_html),
+                "</div>",
+            ]
+        ),
+        unsafe_allow_html=True,
+    )
 
 
 def _run_snapshot_rollback(*, kind: str, snapshot_path: str, dry_run: bool) -> dict[str, Any]:
@@ -801,12 +888,13 @@ def _render_lifecycle_controls(sidebar: Any) -> None:
 def _run_single_turn(
     prompt: str,
     *,
-    attachment_refs: list[dict[str, Any]] | None = None,
     render_container: Any | None = None,
 ) -> None:
-    """执行一轮真实 LangGraph 对话，并实时把 token 打到页面上。"""
-    memo_service = MemoService()
-    rendered_user_content = f"{prompt}{_format_attachment_refs_markdown(attachment_refs)}"
+    """通过 Streamable HTTP MCP 执行一轮真实 LangGraph 对话，并实时显示 token。"""
+    rendered_user_content = prompt
+    # Demo 是 memo 的外部 Agent：每次 UI 提交都由它生成完整业务 key，
+    # 而不是让 memo 替它定义 request/turn/run/event 的业务语义。
+    turn_keys = build_demo_turn_keys(st.session_state.session_id)
     # 先把用户消息写进前端聊天历史，再启动真实 LangGraph 流程，保证 UI 与事件流顺序一致。
     st.session_state.messages.append(new_chat_message("user", rendered_user_content))
     container = render_container or st
@@ -826,13 +914,19 @@ def _run_single_turn(
         # 页面这里只负责把 token 和最终 trace 显示出来。
         final_state, trace = asyncio.run(
             run_graph_turn_stream(
-                memo_service=memo_service,
                 session_id=st.session_state.session_id,
                 user_id=st.session_state.user_id,
                 user_input=prompt,
-                attachment_refs=attachment_refs,
+                request_id=turn_keys.request_id,
+                turn_id=turn_keys.turn_id,
+                run_id=turn_keys.run_id,
+                user_event_id=turn_keys.user_event_id,
+                user_dedupe_key=turn_keys.user_dedupe_key,
+                assistant_event_id=turn_keys.assistant_event_id,
+                assistant_dedupe_key=turn_keys.assistant_dedupe_key,
+                error_event_id=turn_keys.error_event_id,
+                error_dedupe_key=turn_keys.error_dedupe_key,
                 on_token=on_token,
-                access_mode=st.session_state.memo_access_mode,
             )
         )
         # 有些模型/网关可能流式阶段正常、最终 state 却给空字符串；
@@ -862,7 +956,7 @@ def _render_observability(snapshot: dict[str, Any]) -> None:
         st.subheader("memo 调用通道")
         st.json(
             {
-                "mode": st.session_state.get("memo_access_mode", "direct"),
+                "mode": "mcp",
                 "mcp_tool_names": trace.get("mcp_tool_names", []),
                 "mcp_calls": trace.get("mcp_calls", []),
             }
@@ -1154,15 +1248,11 @@ def _render_observability(snapshot: dict[str, Any]) -> None:
         if l2_cards:
             # 这里优先展示“主功能卡片”，避免用户一上来就被大块 JSON 吓退。
             st.caption("L2 主功能状态：这里直接展示最近一次 build_l2 是否具备可演化场景块能力。")
-            cols = st.columns(len(l2_cards))
-            for index, card in enumerate(l2_cards):
-                cols[index].metric(card["label"], card["value"], help=card.get("help") or None)
+            _render_metric_strip(l2_cards)
         l3_cards = _build_l3_persona_cards(task_recovery_summary if isinstance(task_recovery_summary, dict) else {})
         if l3_cards:
             st.caption("L3 主功能状态：这里直接展示最近一次 refresh_persona 是否真的从 L2 场景块提炼。")
-            cols = st.columns(len(l3_cards))
-            for index, card in enumerate(l3_cards):
-                cols[index].metric(card["label"], card["value"], help=card.get("help") or None)
+            _render_metric_strip(l3_cards)
         st.json(task_recovery_summary)
         st.subheader("最近 memo_tasks")
         st.json(snapshot["tasks"] or {"hint": "发送消息后，这里会显示 memo_tasks 的最新记录。"})
@@ -1178,11 +1268,14 @@ def _render_observability(snapshot: dict[str, Any]) -> None:
         recovery_plan = snapshot.get("pipeline_recovery_plan", {})
         if isinstance(recovery_plan, dict) and isinstance(recovery_plan.get("primary_step"), dict):
             primary = recovery_plan["primary_step"]
-            cols = st.columns(4)
-            cols[0].metric("优先区域", str(primary.get("area") or "unknown"))
-            cols[1].metric("优先阶段", str(primary.get("stage") or "unknown"))
-            cols[2].metric("状态", str(primary.get("status") or "unknown"))
-            cols[3].metric("需要恢复", "是" if recovery_plan.get("has_recovery_work") else "否")
+            _render_metric_strip(
+                [
+                    {"label": "优先区域", "value": str(primary.get("area") or "unknown")},
+                    {"label": "优先阶段", "value": str(primary.get("stage") or "unknown")},
+                    {"label": "状态", "value": str(primary.get("status") or "unknown")},
+                    {"label": "需要恢复", "value": "是" if recovery_plan.get("has_recovery_work") else "否"},
+                ]
+            )
             if primary.get("command"):
                 st.code(str(primary["command"]))
         st.json(recovery_plan)
@@ -1262,13 +1355,9 @@ def main() -> None:
         st.rerun()
 
     sidebar.header("会话控制")
-    access_label = sidebar.radio(
-        "memo 调用模式",
-        options=["Python 直连", "MCP stdio"],
-        index=1 if st.session_state.memo_access_mode == "mcp" else 0,
-        help="MCP 模式会启动本地 memo-mcp 子进程，并通过真实协议执行本轮调用。",
-    )
-    st.session_state.memo_access_mode = "mcp" if access_label == "MCP stdio" else "direct"
+    mcp_url = os.getenv("MEMO_MCP_URL", "http://127.0.0.1:8000/mcp")
+    sidebar.success("调用通道：MCP Streamable HTTP（固定）")
+    sidebar.caption(f"每轮对话都会通过 {mcp_url} 执行工具发现、记忆召回和回答落库。")
     sidebar.text_input("当前 session_id", value=st.session_state.session_id, disabled=True)
     if sidebar.button("新建会话"):
         # 新建会话只切前端正在使用的 session_id，不会删除旧会话，方便横向对比回放结果。
@@ -1287,24 +1376,10 @@ def main() -> None:
         chat_panel = st.container(height=620, border=True)
         with chat_panel:
             _render_chat_history()
-        uploaded_files = st.file_uploader(
-            "可选：给本轮消息附带文档或图片",
-            accept_multiple_files=True,
-            key=f"attachment-uploader-{st.session_state.attachment_uploader_nonce}",
-            disabled=st.session_state.memo_access_mode == "mcp",
-            help="首版 MCP 工具未开放附件 capture；上传附件请使用 Python 直连模式。",
-        )
+        st.caption("当前 MCP v1 暂未开放附件 capture，Demo 仅测试文本对话和记忆工具。")
         prompt = st.chat_input("输入你的问题，观察召回、落库、提取和画像刷新的变化")
         if prompt:
-            # 附件先落 sandbox 生成 refs，再和本轮用户输入一起进入真实 capture / recall 链路。
-            attachment_refs = _save_uploaded_attachments(
-                uploaded_files or [],
-                session_id=st.session_state.session_id,
-                user_id=st.session_state.user_id,
-            )
-            _run_single_turn(prompt, attachment_refs=attachment_refs, render_container=chat_panel)
-            # 递增 uploader nonce，强制让 Streamlit 重新挂载上传控件，避免上一轮附件残留。
-            st.session_state.attachment_uploader_nonce += 1
+            _run_single_turn(prompt, render_container=chat_panel)
             st.rerun()
 
         st.divider()

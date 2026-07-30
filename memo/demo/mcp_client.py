@@ -1,23 +1,24 @@
-"""Streamlit Demo 使用的真实 stdio MCP 客户端代理。"""
+"""Streamlit Demo 使用的真实 Streamable HTTP MCP 客户端代理。"""
 
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
 import json
-from pathlib import Path
-import sys
+import os
 from time import perf_counter
 from types import SimpleNamespace
 from typing import Any
 
 from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
+try:
+    from mcp.client.streamable_http import streamable_http_client
+except ImportError:  # mcp 1.27 的旧命名，兼容项目的 v1 下限
+    from mcp.client.streamable_http import streamablehttp_client as streamable_http_client
 
 from app.adapters.host_adapter import HostTurnContext
 from app.memo.kernel import CaptureRecord
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MCP_QUERY_TOOL_NAMES = {
     "memo_memory_search",
     "memo_conversation_search",
@@ -67,6 +68,11 @@ def _capture_record(payload: dict[str, Any]) -> CaptureRecord:
         event_id=payload.get("event_id"),
         event_type=payload.get("event_type"),
         status=payload.get("status"),
+        request_id=payload.get("request_id"),
+        turn_id=payload.get("turn_id"),
+        run_id=payload.get("run_id"),
+        dedupe_key=payload.get("dedupe_key"),
+        content_hash=payload.get("content_hash"),
     )
     conversation_id = payload.get("conversation_id")
     conversation = SimpleNamespace(id=conversation_id) if conversation_id is not None else None
@@ -78,24 +84,26 @@ def _capture_record(payload: dict[str, Any]) -> CaptureRecord:
 
 
 class MemoMCPClient:
-    """管理单轮 Demo 所需的 stdio 子进程、MCP session 和调用追踪。"""
+    """管理单轮 Demo 所需的 HTTP MCP session 和调用追踪。
 
-    def __init__(self) -> None:
+    Server 独立运行，地址通过 ``MEMO_MCP_URL`` 配置；默认是本机的
+    ``http://127.0.0.1:8000/mcp``。
+    """
+
+    def __init__(self, url: str | None = None) -> None:
+        self.url = url or os.getenv("MEMO_MCP_URL", "http://127.0.0.1:8000/mcp")
         self._stack = AsyncExitStack()
         self._session: ClientSession | None = None
         self.calls: list[dict[str, Any]] = []
         self.tool_names: list[str] = []
 
     async def __aenter__(self) -> "MemoMCPClient":
-        parameters = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "app.adapters.mcp_server"],
-            cwd=PROJECT_ROOT,
-        )
-        read_stream, write_stream = await self._stack.enter_async_context(stdio_client(parameters))
-        self._session = await self._stack.enter_async_context(ClientSession(read_stream, write_stream))
         started = perf_counter()
         try:
+            read_stream, write_stream, _get_session_id = await self._stack.enter_async_context(
+                streamable_http_client(self.url)
+            )
+            self._session = await self._stack.enter_async_context(ClientSession(read_stream, write_stream))
             await self._session.initialize()
             tools = await self._session.list_tools()
             self.tool_names = [tool.name for tool in tools.tools]
@@ -117,7 +125,10 @@ class MemoMCPClient:
                 }
             )
             await self._stack.aclose()
-            raise
+            raise RuntimeError(
+                f"无法连接 memo Streamable HTTP MCP Server: {self.url}。"
+                "请先运行 `python -m app.adapters.mcp_server`，或设置 MEMO_MCP_URL。"
+            ) from exc
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -201,8 +212,9 @@ class MCPHostAdapter:
 
     async def before_model_call(self, *, session_id: str, user_id: str, user_input: str, **kwargs: Any) -> HostTurnContext:
         arguments: dict[str, Any] = {"session_id": session_id, "user_id": user_id, "message": user_input}
-        if kwargs.get("turn_id"):
-            arguments["turn_id"] = kwargs["turn_id"]
+        for key in ("request_id", "turn_id", "run_id", "event_id", "dedupe_key"):
+            if kwargs.get(key):
+                arguments[key] = kwargs[key]
         payload = await self.client.call_tool("memo_before_turn", arguments)
         context = HostTurnContext(
             session_id=str(payload["session_id"]),
@@ -223,7 +235,11 @@ class MCPHostAdapter:
             raise ValueError(f"缺少 turn_id={context.turn_id} 对应的 MCP context_key")
         payload = await self.client.call_tool(
             "memo_after_turn",
-            {"context_key": context_key, "assistant_output": assistant_output},
+            {
+                "context_key": context_key,
+                "assistant_output": assistant_output,
+                **{key: kwargs[key] for key in ("request_id", "event_id", "dedupe_key") if kwargs.get(key)},
+            },
         )
         del self._context_keys[context.turn_id]
         return _capture_record(payload)

@@ -118,8 +118,8 @@ def test_memo_tool_schemas_include_precise_drilldown_tools():
 
 
 @pytest.mark.asyncio
-async def test_demo_mcp_mode_uses_stdio_proxy_and_keeps_model_input(monkeypatch):
-    """MCP 模式应切换调用通道，但继续把 before_turn 的 model_input 交给同一条图。"""
+async def test_demo_always_uses_streamable_http_mcp_and_keeps_model_input(monkeypatch):
+    """Demo 应固定使用 MCP，并把 before_turn 的 model_input 交给同一条图。"""
 
     from demo import mcp_client as mcp_client_module
 
@@ -164,13 +164,27 @@ async def test_demo_mcp_mode_uses_stdio_proxy_and_keeps_model_input(monkeypatch)
                 }
             raise AssertionError(name)
 
+    seen_runtime_kwargs = {}
+
     async def fake_run_with_runtime(*, host_adapter, session_id, user_id, user_input, **kwargs):
+        seen_runtime_kwargs.update(kwargs)
         context = await host_adapter.before_model_call(
             session_id=session_id,
             user_id=user_id,
             user_input=user_input,
+            request_id=kwargs.get("request_id"),
+            turn_id=kwargs.get("turn_id"),
+            run_id=kwargs.get("run_id"),
+            event_id=kwargs.get("user_event_id"),
+            dedupe_key=kwargs.get("user_dedupe_key"),
         )
-        record = await host_adapter.after_model_call(context=context, assistant_output="world")
+        record = await host_adapter.after_model_call(
+            context=context,
+            assistant_output="world",
+            request_id=kwargs.get("request_id"),
+            event_id=kwargs.get("assistant_event_id"),
+            dedupe_key=kwargs.get("assistant_dedupe_key"),
+        )
         trace = empty_trace(user_input)
         trace.final_model_input = context.model_input
         trace.assistant_output = "world"
@@ -181,17 +195,26 @@ async def test_demo_mcp_mode_uses_stdio_proxy_and_keeps_model_input(monkeypatch)
     monkeypatch.setattr(langgraph_app, "_run_graph_turn_stream_with_runtime", fake_run_with_runtime)
 
     final_state, trace = await langgraph_app.run_graph_turn_stream(
-        memo_service=SimpleNamespace(),
         session_id="s1",
         user_id="u1",
         user_input="hello",
-        access_mode="mcp",
+        request_id="req-1",
+        turn_id="turn-1",
+        run_id="run-1",
+        user_event_id="evt-user-1",
+        user_dedupe_key="user-1",
+        assistant_event_id="evt-assistant-1",
+        assistant_dedupe_key="assistant-1",
+        error_event_id="evt-error-1",
+        error_dedupe_key="error-1",
     )
 
-    assert final_state["memo_access_mode"] == "mcp"
+    assert final_state["memo_transport"] == "mcp_streamable_http"
     assert final_state["model_input"] == "[MCP memory]\nhello"
     assert trace.final_model_input == "[MCP memory]\nhello"
     assert trace.extract_enqueue_result == "job-1"
+    assert seen_runtime_kwargs["user_event_id"] == "evt-user-1"
+    assert seen_runtime_kwargs["assistant_event_id"] == "evt-assistant-1"
     assert [item.get("tool_name") for item in trace.mcp_calls if item.get("tool_name")] == [
         "memo_before_turn",
         "memo_after_turn",
@@ -199,8 +222,8 @@ async def test_demo_mcp_mode_uses_stdio_proxy_and_keeps_model_input(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_demo_graph_turn_uses_host_adapter(monkeypatch):
-    """Demo 一轮对话应通过 HostAdapter 做 before/after，而不是在 demo 里重复定义 capture 语义。"""
+async def test_demo_graph_runtime_uses_injected_host_adapter(monkeypatch):
+    """内部图 runtime 应通过注入的 HostAdapter 做 before/after，不重复定义 capture 语义。"""
 
     calls: list[tuple[str, dict]] = []
 
@@ -222,7 +245,16 @@ async def test_demo_graph_turn_uses_host_adapter(monkeypatch):
                 user_record=CaptureRecord(event=SimpleNamespace(id=1, event_id="evt-user"), conversation=None),
             )
 
-        async def after_model_call(self, *, context, assistant_output, status="done", request_id=None):
+        async def after_model_call(
+            self,
+            *,
+            context,
+            assistant_output,
+            status="done",
+            request_id=None,
+            event_id=None,
+            dedupe_key=None,
+        ):
             calls.append(
                 (
                     "after_model_call",
@@ -231,6 +263,8 @@ async def test_demo_graph_turn_uses_host_adapter(monkeypatch):
                         "assistant_output": assistant_output,
                         "status": status,
                         "request_id": request_id,
+                        "event_id": event_id,
+                        "dedupe_key": dedupe_key,
                     },
                 )
             )
@@ -256,15 +290,23 @@ async def test_demo_graph_turn_uses_host_adapter(monkeypatch):
             "tool_results": [{"tool_name": "memo_memory_search", "result": {"items": []}}],
         }
 
-    monkeypatch.setattr(langgraph_app, "MemoHostAdapter", FakeHostAdapter)
     monkeypatch.setattr(langgraph_app, "_run_agent_node", fake_run_agent_node)
     monkeypatch.setattr(langgraph_app, "get_all_text_model_configs", lambda: {"agent_chat": {"model": "fake"}})
 
-    final_state, trace = await langgraph_app.run_graph_turn_stream(
-        memo_service=FakeMemoService(),
+    fake_service = FakeMemoService()
+    final_state, trace = await langgraph_app._run_graph_turn_stream_with_runtime(
+        memo_service=fake_service,
+        host_adapter=FakeHostAdapter(fake_service),
         session_id="s1",
         user_id="u1",
         user_input="你好",
+        request_id="req-external",
+        turn_id="turn-external",
+        run_id="run-external",
+        user_event_id="evt-user-external",
+        user_dedupe_key="user-external",
+        assistant_event_id="evt-assistant-external",
+        assistant_dedupe_key="assistant-external",
     )
 
     # 顺序上必须是 before -> agent_node -> after；L1 是否入队由 capture 阶段的主
@@ -279,6 +321,12 @@ async def test_demo_graph_turn_uses_host_adapter(monkeypatch):
     assert trace.final_model_input == "[当前用户输入]\n你好"
     assert trace.assistant_output == "好的，我会继续用中文注释。"
     assert trace.tool_results[0]["tool_name"] == "memo_memory_search"
+    before_kwargs = next(kwargs for name, kwargs in calls if name == "before_model_call")
+    after_kwargs = next(kwargs for name, kwargs in calls if name == "after_model_call")
+    assert before_kwargs["event_id"] == "evt-user-external"
+    assert before_kwargs["dedupe_key"] == "user-external"
+    assert after_kwargs["event_id"] == "evt-assistant-external"
+    assert after_kwargs["dedupe_key"] == "assistant-external"
 
 
 @pytest.mark.asyncio

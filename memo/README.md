@@ -92,11 +92,13 @@ python examples/external_langgraph_agent.py --user-id demo-user --message "你�
 
 `examples/host_adapter_gateway.py` 只是可选 sidecar 示例，不是当前主功能。
 
-## 本地 MCP 接入
+## MCP 接入
 
-`memo` 提供一个本机 stdio MCP Server，让其他 Agent 不必 import Python 包也能使用记忆主链。
+`memo` 提供一个基于 Streamable HTTP 的 MCP Server，让其他 Agent 不必 import Python 包也能使用记忆主链。默认只监听本机 `127.0.0.1:8000`，MCP 端点是 `http://127.0.0.1:8000/mcp`。
 
-安装依赖后可以直接启动：
+完整的参数、返回结构、调用示例、重试规则和排错说明见 [memo MCP 使用手册](memo%20MCP%20使用手册.md)。
+
+先启动独立的 MCP Server：
 
 ```bash
 memo-mcp
@@ -104,23 +106,76 @@ memo-mcp
 python -m app.adapters.mcp_server
 ```
 
+### Server 监听地址
+
+MCP Server 的完整地址由 `host + port + path` 组成。默认值是：
+
+| 配置 | 默认值 | 含义 |
+|---|---|---|
+| `MEMO_MCP_HOST` / `--host` | `127.0.0.1` | Server 监听网卡；本机开发保持这个值。 |
+| `MEMO_MCP_PORT` / `--port` | `8000` | Server 监听端口。 |
+| `MEMO_MCP_PATH` / `--path` | `/mcp` | Streamable HTTP MCP 路径。 |
+
+例如，把 Server 改到 `http://127.0.0.1:8765/mcp`：
+
+```bash
+python -m app.adapters.mcp_server --host 127.0.0.1 --port 8765 --path /mcp
+```
+
+或用环境变量：
+
+```bash
+MEMO_MCP_HOST=127.0.0.1 \
+MEMO_MCP_PORT=8765 \
+MEMO_MCP_PATH=/mcp \
+python -m app.adapters.mcp_server
+```
+
+### Demo 连接地址
+
+Demo 不读取上述三个 Server 监听变量；它通过单个 `MEMO_MCP_URL` 连接 Server。该值必须与前一节拼出的完整地址一致：
+
+```bash
+# 终端一：启动 Server
+python -m app.adapters.mcp_server --host 127.0.0.1 --port 8765 --path /mcp
+
+# 终端二：Demo 连接相同 URL
+MEMO_MCP_URL=http://127.0.0.1:8765/mcp streamlit run demo/streamlit_app.py
+```
+
+如果 Server 使用默认 `127.0.0.1:8000/mcp`，则可省略 `MEMO_MCP_URL`。
+
 首版只开放 5 个工具：
 
-- `memo_before_turn(user_id, session_id, message, turn_id?)`：模型调用前保存用户消息并执行 recall，返回 `context_key` 和 `model_input`。
-- `memo_after_turn(context_key, assistant_output)`：保存模型最终回答并完成本轮；成功后 `context_key` 失效。
+- `memo_before_turn(user_id, session_id, message, request_id?, turn_id?, run_id?, event_id?, dedupe_key?)`：模型调用前保存用户消息并执行 recall，返回 `context_key`、`model_input` 和记忆召回结果；业务 key 会被原样回显，便于调用方审计。
+- `memo_after_turn(context_key, assistant_output, request_id?, event_id?, dedupe_key?)`：保存模型最终回答并完成本轮；成功后 `context_key` 失效。
 - `memo_memory_search(user_id, query, session_id?, limit=5)`：搜索 L1 长期记忆。
 - `memo_conversation_search(user_id, query, session_id?, limit=8)`：搜索 L0 原始对话证据。
 - `memo_drill_down_memory(user_id, memory_id)`：从 L1 记忆下钻到原始事件和附件证据。
 
-其他 Agent 的通用 stdio 配置示例：
+事件防重 key 契约：
+
+| Key | 生成方 | 用途 |
+|---|---|---|
+| `request_id` | 外部 Agent / Demo 应生成 | 表示同一次外部请求；网络重试或 UI 重试必须复用。 |
+| `turn_id` | 外部 Agent / Demo 应生成 | 表示一轮 user -> recall -> assistant；默认 dedupe_key 依赖它。 |
+| `run_id` | 外部 Agent / Demo 应生成 | 表示一次 Agent 执行链路，主要用于审计和串联 tool/error。 |
+| `event_id` | 外部 Agent / Demo 应为每条事件生成 | 表示单条 L0 事件，适合事件级重放；用户消息和助手消息必须使用不同值。 |
+| `dedupe_key` | 外部 Agent / Demo 应为每类事件生成 | 表示同一 turn 内同类事件的防重键；用户消息和助手消息必须使用不同值。 |
+| `content_hash` | memo 生成 | 只做内容指纹和索引一致性诊断，不自动阻止写入。 |
+| `context_key` | MCP Server 生成 | 只在 `before_turn -> after_turn` 之间找回临时上下文，不作为入库防重键。 |
+
+`request_id / turn_id / run_id / event_id / dedupe_key` 的所有权属于外部 Agent。它们出现在 MCP 返回中只是回显实际落库值（兼容旧调用方未传 key 时也能知道 memo 的兜底值），不是要求 Agent 使用 memo 生成的值。Streamlit Demo 已始终全量传入用户、助手和错误事件所需的业务 key；只有 `context_key` 必须由 memo MCP Server 创建。
+
+L0 事件防重优先级固定为：`event_id` -> `request_id + user_id + session_id + event_type` -> `user_id + session_id + turn_id + event_type + dedupe_key`。相同文本但不同 `request_id/turn_id` 会被视为用户主动发送的两轮，不会因为 `content_hash` 相同而被误杀。
+
+其他 Agent 的通用 Streamable HTTP 配置示例：
 
 ```json
 {
   "mcpServers": {
     "memo": {
-      "command": "/absolute/path/to/python",
-      "args": ["-m", "app.adapters.mcp_server"],
-      "cwd": "/absolute/path/to/memo"
+      "url": "http://127.0.0.1:8000/mcp"
     }
   }
 }
@@ -134,9 +189,19 @@ memo_before_turn -> Agent 使用 model_input 调模型
                  -> memo_after_turn
 ```
 
-Streamlit Demo 侧栏的“memo 调用模式”可切换为 `MCP stdio`。该模式会启动真实 MCP 子进程，依次完成协议初始化、`list_tools`、生命周期调用和主动查询；右侧“LangGraph 状态”会展示工具参数、结果、耗时和协议错误。首版 MCP 模式不支持附件 capture，上传附件请使用 `Python 直连`。
+Streamlit Demo 固定使用 `MCP Streamable HTTP`，不再提供 Python 直连开关。启动 Demo 前必须先启动上面的 MCP Server；Demo 默认连接 `http://127.0.0.1:8000/mcp`，也可以通过 `MEMO_MCP_URL` 指定其他地址。每轮会通过真实协议完成初始化、`list_tools`、生命周期调用和主动查询；右侧“LangGraph 状态”会展示工具参数、结果、耗时和协议错误。当前 MCP v1 Demo 只支持文本对话，暂不开放附件 capture。
 
-当前 MCP 只面向同机可信 Agent，没有网络监听和鉴权。远程部署前必须把 `user_id` 与认证身份绑定，不能继续信任模型传入的用户标识。
+启动顺序：
+
+```bash
+# 终端一：MCP Server（默认 http://127.0.0.1:8000/mcp）
+python -m app.adapters.mcp_server
+
+# 终端二：Streamlit Demo
+MEMO_MCP_URL=http://127.0.0.1:8000/mcp streamlit run demo/streamlit_app.py
+```
+
+当前默认配置只面向同机可信 Agent，没有鉴权。远程部署前必须使用 HTTPS 和认证，把 `user_id` 与认证身份绑定，不能继续信任模型传入的用户标识；同时需要把 `context_key` 状态外置到 Redis/数据库，才能安全支持多 worker。
 
 ## CLI 最小入口
 

@@ -89,6 +89,8 @@ class LangGraphMemoAdapter:
         turn_id: str | None = None,
         run_id: str | None = None,
         request_id: str | None = None,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
         recall_limit: int = 5,
     ) -> dict[str, Any]:
         """模型节点前调用：capture 用户消息、recall，并返回可直接喂给 LangGraph 的 state。"""
@@ -101,6 +103,8 @@ class LangGraphMemoAdapter:
             turn_id=turn_id,
             run_id=run_id,
             request_id=request_id,
+            event_id=event_id,
+            dedupe_key=dedupe_key,
             recall_limit=recall_limit,
         )
         return state_from_host_context(user_input, host_context)

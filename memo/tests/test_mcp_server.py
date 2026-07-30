@@ -1,10 +1,14 @@
-"""memo MCP Server 的工具契约、上下文生命周期和真实 stdio 协议测试。"""
+"""memo MCP Server 的工具契约、上下文生命周期和真实 HTTP 协议测试。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import asyncio
+import socket
 from pathlib import Path
+import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -91,10 +95,22 @@ class _HostAdapter:
             user_id=kwargs["user_id"],
             user_input=kwargs["user_input"],
             turn_id=kwargs.get("turn_id") or "turn-1",
-            run_id="run-1",
+            run_id=kwargs.get("run_id") or "run-1",
             model_input="[memory] memo\n[user] hello",
             recall_result=_recall_result(),
-            user_record=CaptureRecord(event=SimpleNamespace(id=1, event_id="evt-1", event_type="user_message", status="done")),
+            user_record=CaptureRecord(
+                event=SimpleNamespace(
+                    id=1,
+                    event_id=kwargs.get("event_id") or "evt-1",
+                    event_type="user_message",
+                    status="done",
+                    request_id=kwargs.get("request_id"),
+                    turn_id=kwargs.get("turn_id") or "turn-1",
+                    run_id=kwargs.get("run_id") or "run-1",
+                    dedupe_key=kwargs.get("dedupe_key") or "user_input:turn-1",
+                    content_hash="hash-user",
+                )
+            ),
         )
 
     async def after_model_call(self, **kwargs):
@@ -102,7 +118,17 @@ class _HostAdapter:
         if self.fail_after:
             raise RuntimeError("capture failed")
         return CaptureRecord(
-            event=SimpleNamespace(id=2, event_id="evt-2", event_type="assistant_message", status="done"),
+            event=SimpleNamespace(
+                id=2,
+                event_id=kwargs.get("event_id") or "evt-2",
+                event_type="assistant_message",
+                status="done",
+                request_id=kwargs.get("request_id"),
+                turn_id=kwargs["context"].turn_id,
+                run_id=kwargs["context"].run_id,
+                dedupe_key=kwargs.get("dedupe_key") or f"assistant_final:{kwargs['context'].turn_id}",
+                content_hash="hash-assistant",
+            ),
             conversation=SimpleNamespace(id=22),
             extract_job_id="job-1",
         )
@@ -156,6 +182,63 @@ async def test_mcp_runtime_preserves_context_when_after_turn_fails():
 
 
 @pytest.mark.asyncio
+async def test_mcp_runtime_passes_external_idempotency_keys():
+    host = _HostAdapter()
+    runtime = MemoMCPRuntime(host_adapter=host, ops_service=_OpsService())
+
+    before = await runtime.before_turn(
+        user_id="u1",
+        session_id="s1",
+        message="hello",
+        request_id="req-user",
+        turn_id="turn-external",
+        run_id="run-external",
+        event_id="evt-user-external",
+        dedupe_key="user-custom",
+    )
+    after = await runtime.after_turn(
+        context_key=before["context_key"],
+        assistant_output="world",
+        request_id="req-assistant",
+        event_id="evt-assistant-external",
+        dedupe_key="assistant-custom",
+    )
+
+    assert host.calls[0] == (
+        "before",
+        {
+            "user_id": "u1",
+            "session_id": "s1",
+            "user_input": "hello",
+            "turn_id": "turn-external",
+            "run_id": "run-external",
+            "request_id": "req-user",
+            "event_id": "evt-user-external",
+            "dedupe_key": "user-custom",
+        },
+    )
+    assert host.calls[1][0] == "after"
+    assert host.calls[1][1]["request_id"] == "req-assistant"
+    assert host.calls[1][1]["event_id"] == "evt-assistant-external"
+    assert host.calls[1][1]["dedupe_key"] == "assistant-custom"
+    assert before["event_id"] == "evt-user-external"
+    assert before["request_id"] == "req-user"
+    assert before["dedupe_key"] == "user-custom"
+    assert before["key_sources"] == {
+        "request_id": "external_agent",
+        "turn_id": "external_agent",
+        "run_id": "external_agent",
+        "event_id": "external_agent",
+        "dedupe_key": "external_agent",
+        "context_key": "memo_mcp_server",
+    }
+    assert after["event_id"] == "evt-assistant-external"
+    assert after["request_id"] == "req-assistant"
+    assert after["dedupe_key"] == "assistant-custom"
+    assert after["key_sources"]["event_id"] == "external_agent"
+
+
+@pytest.mark.asyncio
 async def test_mcp_server_registers_only_five_v1_tools_and_maps_queries():
     ops = _OpsService()
     server = create_mcp_server(MemoMCPRuntime(host_adapter=_HostAdapter(), ops_service=ops))
@@ -177,32 +260,55 @@ async def test_mcp_server_registers_only_five_v1_tools_and_maps_queries():
 
 
 @pytest.mark.asyncio
-async def test_real_stdio_protocol_lists_tools_and_returns_tool_error():
-    """必须经过子进程 stdio JSON-RPC，不能用 server.call_tool 代替。"""
+async def test_real_streamable_http_protocol_lists_tools_and_returns_tool_error():
+    """必须经过独立 HTTP 子进程和 MCP Client，不能用 server.call_tool 代替。"""
 
     from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from mcp.client.streamable_http import streamable_http_client
 
     project_root = Path(__file__).resolve().parents[1]
-    parameters = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "app.adapters.mcp_server"],
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    process = subprocess.Popen(
+        [sys.executable, "-m", "app.adapters.mcp_server", "--port", str(port)],
         cwd=project_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    async with stdio_client(parameters) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            tools = await session.list_tools()
-            assert {tool.name for tool in tools.tools} == {
-                "memo_before_turn",
-                "memo_after_turn",
-                "memo_memory_search",
-                "memo_conversation_search",
-                "memo_drill_down_memory",
-            }
-            result = await session.call_tool(
-                "memo_after_turn",
-                {"context_key": "missing", "assistant_output": "hello"},
-            )
-            assert result.isError is True
-            assert "未知或已完成" in "\n".join(getattr(item, "text", "") for item in result.content)
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with socket.socket() as probe:
+                probe.settimeout(0.2)
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("MCP HTTP Server 未在 10 秒内启动")
+
+        async with streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                assert {tool.name for tool in tools.tools} == {
+                    "memo_before_turn",
+                    "memo_after_turn",
+                    "memo_memory_search",
+                    "memo_conversation_search",
+                    "memo_drill_down_memory",
+                }
+                result = await session.call_tool(
+                    "memo_after_turn",
+                    {"context_key": "missing", "assistant_output": "hello"},
+                )
+                assert result.isError is True
+                assert "未知或已完成" in "\n".join(getattr(item, "text", "") for item in result.content)
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)

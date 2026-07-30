@@ -31,11 +31,28 @@ class MemoryEvent(Base):
         Index("ix_memory_events_request_id", "request_id"),
         Index("ix_memory_events_content_hash", "content_hash"),
         Index(
+            "uq_memory_events_request_scope",
+            "user_id",
+            "session_id",
+            "event_type",
+            "request_id",
+            unique=True,
+        ),
+        Index(
             "ix_memory_events_dedupe_scope",
             "session_id",
             "turn_id",
             "event_type",
             "dedupe_key",
+        ),
+        Index(
+            "uq_memory_events_dedupe_scope",
+            "user_id",
+            "session_id",
+            "turn_id",
+            "event_type",
+            "dedupe_key",
+            unique=True,
         ),
     )
 

@@ -18,6 +18,13 @@ class DemoGraphState(TypedDict, total=False):
     user_id: str
     turn_id: str
     run_id: str
+    request_id: str
+    user_event_id: str
+    user_dedupe_key: str
+    assistant_event_id: str
+    assistant_dedupe_key: str
+    error_event_id: str
+    error_dedupe_key: str
     host_context: Any
     user_input: str
     assistant_output: str
@@ -100,6 +107,49 @@ class DemoTrace:
     mcp_tool_names: list[str]
     extract_enqueue_result: str | None
     langgraph_updates: list[dict[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class DemoTurnKeys:
+    """由 Demo 这个外部 Agent 为一轮提交生成的全部业务 key。
+
+    memo 不创建这些业务关联键；它只接收、透传并按其做幂等。唯一例外是
+    ``context_key``，它由 MCP Server 为一次 before/after 临时上下文生成。
+    """
+
+    request_id: str
+    turn_id: str
+    run_id: str
+    user_event_id: str
+    user_dedupe_key: str
+    assistant_event_id: str
+    assistant_dedupe_key: str
+    error_event_id: str
+    error_dedupe_key: str
+
+
+def build_demo_turn_keys(session_id: str, *, submission_id: str | None = None) -> DemoTurnKeys:
+    """为一次 UI 提交生成外部 Agent 的完整业务 key 集合。
+
+    重试同一次提交时，调用方应保存并复用同一个 ``submission_id``；真正再次
+    发送一条消息时则生成新的 submission_id，因此即使文本相同也会是一轮新事件。
+    """
+
+    submission = submission_id or uuid4().hex
+    request_id = f"demo-request:{session_id}:{submission}"
+    turn_id = f"demo-turn:{session_id}:{submission}"
+    run_id = f"demo-run:{session_id}:{submission}"
+    return DemoTurnKeys(
+        request_id=request_id,
+        turn_id=turn_id,
+        run_id=run_id,
+        user_event_id=f"demo-event:user:{session_id}:{submission}",
+        user_dedupe_key=f"user_input:{turn_id}",
+        assistant_event_id=f"demo-event:assistant:{session_id}:{submission}",
+        assistant_dedupe_key=f"assistant_final:{turn_id}",
+        error_event_id=f"demo-event:error:{session_id}:{submission}",
+        error_dedupe_key=f"agent_error:{turn_id}:langgraph_run",
+    )
 
 
 def build_default_ids(user_id: str | None = None) -> tuple[str, str]:

@@ -366,6 +366,7 @@ class MemoKernel:
         request_id: str | None = None,
         parent_event_id: str | None = None,
         dedupe_key: str | None = None,
+        event_id: str | None = None,
     ) -> CaptureRecord:
         """捕获工具调用事件。"""
         return await self.capture_event(
@@ -376,6 +377,7 @@ class MemoKernel:
             request_id=request_id,
             parent_event_id=parent_event_id,
             dedupe_key=dedupe_key,
+            event_id=event_id,
             event_type="tool_call",
             source="tool",
             actor=tool_name,
@@ -396,6 +398,7 @@ class MemoKernel:
         request_id: str | None = None,
         parent_event_id: str | None = None,
         dedupe_key: str | None = None,
+        event_id: str | None = None,
         status: str = "done",
     ) -> CaptureRecord:
         """捕获工具返回事件。"""
@@ -410,6 +413,7 @@ class MemoKernel:
             request_id=request_id,
             parent_event_id=parent_event_id,
             dedupe_key=dedupe_key,
+            event_id=event_id,
             event_type="tool_result",
             source="tool",
             actor=tool_name,
@@ -429,6 +433,7 @@ class MemoKernel:
         request_id: str | None = None,
         parent_event_id: str | None = None,
         dedupe_key: str | None = None,
+        event_id: str | None = None,
     ) -> CaptureRecord:
         """捕获 recall 后注入给模型的记忆摘要。"""
         return await self.capture_event(
@@ -439,6 +444,7 @@ class MemoKernel:
             request_id=request_id,
             parent_event_id=parent_event_id,
             dedupe_key=dedupe_key,
+            event_id=event_id,
             event_type="memory_injection",
             source="memory",
             actor="memo_kernel",
@@ -458,6 +464,7 @@ class MemoKernel:
         request_id: str | None = None,
         parent_event_id: str | None = None,
         dedupe_key: str | None = None,
+        event_id: str | None = None,
         actor: str = "main_agent",
         content_json: dict[str, Any] | None = None,
         status: str = "failed",
@@ -471,6 +478,7 @@ class MemoKernel:
             request_id=request_id,
             parent_event_id=parent_event_id,
             dedupe_key=dedupe_key,
+            event_id=event_id,
             event_type="agent_error",
             source="assistant",
             actor=actor,

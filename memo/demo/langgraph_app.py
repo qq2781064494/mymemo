@@ -26,6 +26,7 @@ from app.memo.prompting import build_memory_tools_guide
 from app.memo.service import MemoService
 from demo.state import DemoGraphState
 from demo.state import DemoTrace
+from demo.state import build_demo_turn_keys
 from demo.state import trace_from_recall_result
 from demo.state import trace_to_dict
 
@@ -265,6 +266,9 @@ def _build_host_capture_node(host_adapter: MemoHostAdapter):
         record = await host_adapter.after_model_call(
             context=host_context,
             assistant_output=str(state.get("assistant_output", "")),
+            request_id=state.get("request_id"),
+            event_id=state.get("assistant_event_id"),
+            dedupe_key=state.get("assistant_dedupe_key"),
         )
         conversation = record.conversation
         return {
@@ -471,14 +475,28 @@ async def _run_graph_turn_stream_with_runtime(
     user_id: str,
     user_input: str,
     attachment_refs: list[dict[str, Any]] | None = None,
+    request_id: str | None = None,
+    turn_id: str | None = None,
+    run_id: str | None = None,
+    user_event_id: str | None = None,
+    user_dedupe_key: str | None = None,
+    assistant_event_id: str | None = None,
+    assistant_dedupe_key: str | None = None,
+    error_event_id: str | None = None,
+    error_dedupe_key: str | None = None,
     on_token: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], DemoTrace]:
-    """使用已选择的直连或 MCP runtime 运行同一条 LangGraph 主链。"""
+    """使用注入的 runtime 运行 LangGraph 主链，供 MCP 代理和单元测试复用。"""
     host_context = await host_adapter.before_model_call(
         session_id=session_id,
         user_id=user_id,
         user_input=user_input,
         attachment_refs=attachment_refs,
+        request_id=request_id,
+        turn_id=turn_id,
+        run_id=run_id,
+        event_id=user_event_id,
+        dedupe_key=user_dedupe_key,
     )
     compiled_graph = build_demo_graph(memo_service, host_adapter)
 
@@ -490,6 +508,13 @@ async def _run_graph_turn_stream_with_runtime(
         "run_id": host_context.run_id,
         "host_context": host_context,
         "user_input": user_input,
+        "request_id": request_id,
+        "user_event_id": user_event_id,
+        "user_dedupe_key": user_dedupe_key,
+        "assistant_event_id": assistant_event_id,
+        "assistant_dedupe_key": assistant_dedupe_key,
+        "error_event_id": error_event_id,
+        "error_dedupe_key": error_dedupe_key,
         "recall_route": host_context.recall_result.recall_route,
         "recall_quality": host_context.recall_result.recall_quality,
         "used_fallback": host_context.recall_result.used_fallback,
@@ -553,6 +578,9 @@ async def _run_graph_turn_stream_with_runtime(
             turn_id=host_context.turn_id,
             run_id=host_context.run_id,
             stage="langgraph_run",
+            request_id=request_id,
+            event_id=error_event_id,
+            dedupe_key=error_dedupe_key,
             error_message=str(exc),
             content_json={"stage": "langgraph_run"},
         )
@@ -582,34 +610,24 @@ async def _run_graph_turn_stream_with_runtime(
 
 async def run_graph_turn_stream(
     *,
-    memo_service: MemoService,
     session_id: str,
     user_id: str,
     user_input: str,
-    attachment_refs: list[dict[str, Any]] | None = None,
+    request_id: str | None = None,
+    turn_id: str | None = None,
+    run_id: str | None = None,
+    user_event_id: str | None = None,
+    user_dedupe_key: str | None = None,
+    assistant_event_id: str | None = None,
+    assistant_dedupe_key: str | None = None,
+    error_event_id: str | None = None,
+    error_dedupe_key: str | None = None,
     on_token: Callable[[str], None] | None = None,
-    access_mode: str = "direct",
 ) -> tuple[dict[str, Any], DemoTrace]:
-    """运行一轮对话；MCP 模式通过真实 stdio 协议复用同一条图。"""
+    """通过真实 Streamable HTTP MCP 协议运行一轮 Demo 对话。"""
 
-    normalized_mode = access_mode.strip().lower()
-    if normalized_mode == "direct":
-        host_adapter = MemoHostAdapter(memo_service=memo_service)
-        return await _run_graph_turn_stream_with_runtime(
-            memo_service=memo_service,
-            host_adapter=host_adapter,
-            session_id=session_id,
-            user_id=user_id,
-            user_input=user_input,
-            attachment_refs=attachment_refs,
-            on_token=on_token,
-        )
-    if normalized_mode != "mcp":
-        raise ValueError(f"未知 memo 调用模式: {access_mode}")
-    if attachment_refs:
-        raise ValueError("首版 MCP Demo 尚未开放附件 capture，请切换到 Python 直连模式上传附件。")
-
-    # 延迟导入让普通库调用方在不使用 Demo MCP 模式时无需初始化客户端模块。
+    # Demo 固定使用 MCP；Python 直连接入仍由 app.adapters 下的公共适配器提供，
+    # 不再作为观察台的可选执行路径。HTTP Server 由独立进程提供。
     from demo.mcp_client import MCPHostAdapter, MCPMemoService, MemoMCPClient
 
     async with MemoMCPClient() as mcp_client:
@@ -621,12 +639,21 @@ async def run_graph_turn_stream(
             session_id=session_id,
             user_id=user_id,
             user_input=user_input,
+            request_id=request_id,
+            turn_id=turn_id,
+            run_id=run_id,
+            user_event_id=user_event_id,
+            user_dedupe_key=user_dedupe_key,
+            assistant_event_id=assistant_event_id,
+            assistant_dedupe_key=assistant_dedupe_key,
+            error_event_id=error_event_id,
+            error_dedupe_key=error_dedupe_key,
             attachment_refs=None,
             on_token=on_token,
         )
         trace.mcp_calls = list(mcp_client.calls)
         trace.mcp_tool_names = list(mcp_client.tool_names)
-        final_state["memo_access_mode"] = "mcp"
+        final_state["memo_transport"] = "mcp_streamable_http"
         final_state["mcp_calls"] = trace.mcp_calls
         final_state["mcp_tool_names"] = trace.mcp_tool_names
         final_state["latest_trace"] = trace_to_dict(trace)
@@ -635,7 +662,6 @@ async def run_graph_turn_stream(
 
 async def run_demo_script_stream(
     *,
-    memo_service: MemoService,
     session_id: str,
     user_id: str,
     prompts: list[str],
@@ -644,11 +670,20 @@ async def run_demo_script_stream(
     """顺序跑一组测试脚本，便于在页面里做多轮回放。"""
     results: list[dict[str, Any]] = []
     for prompt in prompts:
+        turn_keys = build_demo_turn_keys(session_id)
         final_state, _ = await run_graph_turn_stream(
-            memo_service=memo_service,
             session_id=session_id,
             user_id=user_id,
             user_input=prompt,
+            request_id=turn_keys.request_id,
+            turn_id=turn_keys.turn_id,
+            run_id=turn_keys.run_id,
+            user_event_id=turn_keys.user_event_id,
+            user_dedupe_key=turn_keys.user_dedupe_key,
+            assistant_event_id=turn_keys.assistant_event_id,
+            assistant_dedupe_key=turn_keys.assistant_dedupe_key,
+            error_event_id=turn_keys.error_event_id,
+            error_dedupe_key=turn_keys.error_dedupe_key,
             on_token=on_token,
         )
         results.append(final_state)

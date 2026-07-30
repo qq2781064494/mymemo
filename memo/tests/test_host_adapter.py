@@ -109,6 +109,116 @@ async def test_host_adapter_before_and_after_model_call():
 
 
 @pytest.mark.asyncio
+async def test_host_adapter_prefers_external_idempotency_keys():
+    """外部宿主传入的幂等 key 应优先于 adapter 默认生成值。"""
+
+    service = FakeMemoService()
+    adapter = MemoHostAdapter(memo_service=service)
+
+    context = await adapter.before_model_call(
+        session_id="s1",
+        user_id="u1",
+        user_input="你好",
+        turn_id="turn-external",
+        run_id="run-external",
+        request_id="req-user",
+        event_id="evt-user-external",
+        dedupe_key="user-custom",
+    )
+    await adapter.after_model_call(
+        context=context,
+        assistant_output="你好",
+        request_id="req-assistant",
+        event_id="evt-assistant-external",
+        dedupe_key="assistant-custom",
+    )
+
+    assert service.calls[0][1]["turn_id"] == "turn-external"
+    assert service.calls[0][1]["run_id"] == "run-external"
+    assert service.calls[0][1]["request_id"] == "req-user"
+    assert service.calls[0][1]["event_id"] == "evt-user-external"
+    assert service.calls[0][1]["dedupe_key"] == "user-custom"
+    assert service.calls[2][1]["request_id"] == "req-assistant"
+    assert service.calls[2][1]["event_id"] == "evt-assistant-external"
+    assert service.calls[2][1]["dedupe_key"] == "assistant-custom"
+
+
+@pytest.mark.asyncio
+async def test_host_adapter_passes_external_keys_for_tool_and_error_events():
+    """除 user/assistant 外，外部宿主也能为 tool/error 事件提供完整幂等 key。"""
+
+    service = FakeMemoService()
+    adapter = MemoHostAdapter(memo_service=service)
+    context = await adapter.before_model_call(session_id="s1", user_id="u1", user_input="你好")
+
+    await adapter.on_tool_call(
+        context=context,
+        tool_name="lookup",
+        payload={"query": "memo"},
+        tool_run_id="tool-run-1",
+        request_id="req-tool",
+        event_id="evt-tool-call",
+        dedupe_key="tool-call-custom",
+    )
+    await adapter.on_tool_result(
+        context=context,
+        tool_name="lookup",
+        payload={"result": "ok"},
+        tool_run_id="tool-run-1",
+        request_id="req-tool",
+        event_id="evt-tool-result",
+        dedupe_key="tool-result-custom",
+    )
+    await adapter.on_error(
+        session_id="s1",
+        user_id="u1",
+        turn_id=context.turn_id,
+        run_id=context.run_id,
+        error_message="boom",
+        request_id="req-error",
+        event_id="evt-error",
+        dedupe_key="error-custom",
+    )
+
+    kernel_calls = service.kernel.calls
+    assert kernel_calls[1][1]["event_id"] == "evt-tool-call"
+    assert kernel_calls[1][1]["dedupe_key"] == "tool-call-custom"
+    assert kernel_calls[2][1]["event_id"] == "evt-tool-result"
+    assert kernel_calls[2][1]["dedupe_key"] == "tool-result-custom"
+    assert kernel_calls[3][1]["event_id"] == "evt-error"
+    assert kernel_calls[3][1]["dedupe_key"] == "error-custom"
+
+
+@pytest.mark.asyncio
+async def test_host_adapter_reuses_captured_event_turn_when_request_dedupes():
+    """request_id 命中旧事件时，context 应采用旧事件上的 turn/run。"""
+
+    class DedupedMemoService(FakeMemoService):
+        async def capture_user_message(self, **kwargs):
+            self.calls.append(("capture_user_message", kwargs))
+            return CaptureRecord(
+                event=SimpleNamespace(event_id="evt-old", id=10, turn_id="turn-old", run_id="run-old"),
+                conversation=SimpleNamespace(id=11),
+            )
+
+    service = DedupedMemoService()
+    adapter = MemoHostAdapter(memo_service=service)
+
+    context = await adapter.before_model_call(
+        session_id="s1",
+        user_id="u1",
+        user_input="你好",
+        request_id="req-retry",
+    )
+
+    assert context.turn_id == "turn-old"
+    assert context.run_id == "run-old"
+    assert service.calls[1][0] == "recall"
+    assert service.calls[1][1]["turn_id"] == "turn-old"
+    assert service.calls[1][1]["run_id"] == "run-old"
+
+
+@pytest.mark.asyncio
 async def test_host_adapter_captures_tool_and_error_events():
     """tool runtime 仍归宿主，adapter 只把 tool_call/tool_result/error 写成 memo 事件。"""
 

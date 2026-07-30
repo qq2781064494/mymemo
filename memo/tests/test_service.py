@@ -98,6 +98,7 @@ async def test_capture_user_message_enqueues_event_chunk_embedding(monkeypatch):
         run_id=None,
         request_id=None,
         dedupe_key=None,
+        event_id=None,
     ):
         nonlocal captured_attachment_refs
         captured_attachment_refs = attachment_refs

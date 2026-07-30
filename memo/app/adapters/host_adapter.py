@@ -244,6 +244,7 @@ class MemoHostAdapter:
         run_id: str | None = None,
         request_id: str | None = None,
         dedupe_key: str | None = None,
+        event_id: str | None = None,
         error_message: str | None = None,
     ) -> CaptureRecord:
         """写入只审计、不沉淀的事件。
@@ -263,6 +264,7 @@ class MemoHostAdapter:
             run_id=run_id,
             request_id=request_id,
             dedupe_key=dedupe_key,
+            event_id=event_id,
             content_text=content_text,
             content_json=self._policy_json(hook_name, content_json),
             error_message=error_message,
@@ -632,7 +634,7 @@ class MemoHostAdapter:
                 "default_dedupe_key": "user_input:{turn_id}",
                 "extractable_by_default": True,
                 "required_fields": ["session_id", "user_id", "content"],
-                "optional_fields": ["turn_id", "run_id", "request_id", "attachment_refs"],
+                "optional_fields": ["turn_id", "run_id", "request_id", "event_id", "dedupe_key", "attachment_refs"],
             },
             "assistant_message": {
                 "source": "assistant",
@@ -640,7 +642,7 @@ class MemoHostAdapter:
                 "default_dedupe_key": "assistant_final:{turn_id}",
                 "extractable_by_default": True,
                 "required_fields": ["session_id", "user_id", "content"],
-                "optional_fields": ["turn_id", "run_id", "request_id", "status"],
+                "optional_fields": ["turn_id", "run_id", "request_id", "event_id", "dedupe_key", "status"],
             },
             "tool_call": {
                 "source": "tool",
@@ -648,7 +650,7 @@ class MemoHostAdapter:
                 "default_dedupe_key": "tool_call:{tool_run_id}",
                 "extractable_by_default": False,
                 "required_fields": ["session_id", "user_id", "tool_name", "payload"],
-                "optional_fields": ["turn_id", "run_id", "request_id", "tool_run_id"],
+                "optional_fields": ["turn_id", "run_id", "request_id", "event_id", "dedupe_key", "tool_run_id"],
             },
             "tool_result": {
                 "source": "tool",
@@ -656,7 +658,7 @@ class MemoHostAdapter:
                 "default_dedupe_key": "tool_result:{tool_run_id}",
                 "extractable_by_default": True,
                 "required_fields": ["session_id", "user_id", "tool_name", "payload"],
-                "optional_fields": ["turn_id", "run_id", "request_id", "tool_run_id", "status"],
+                "optional_fields": ["turn_id", "run_id", "request_id", "event_id", "dedupe_key", "tool_run_id", "status"],
             },
             "agent_error": {
                 "source": "assistant",
@@ -664,7 +666,7 @@ class MemoHostAdapter:
                 "default_dedupe_key": "agent_error:{turn_id_or_no_turn}:{stage}",
                 "extractable_by_default": False,
                 "required_fields": ["session_id", "user_id", "error_message", "stage"],
-                "optional_fields": ["turn_id", "run_id", "request_id", "content_json"],
+                "optional_fields": ["turn_id", "run_id", "request_id", "event_id", "dedupe_key", "content_json"],
             },
             "system_message": {
                 "source": "system",
@@ -685,7 +687,9 @@ class MemoHostAdapter:
             "turn_contract": {
                 "turn_id": "一轮 user -> recall -> assistant 的逻辑分组；tool/error 可挂在同一 turn 下。",
                 "run_id": "一次宿主运行链路 id，用于串起 recall、tool、assistant、error。",
-                "request_id": "上游请求幂等/审计 id，可由外部宿主提供。",
+                "request_id": "上游请求幂等/审计 id，可由外部宿主提供；同一次请求重试必须复用。",
+                "event_id": "单条 L0 事件 id；外部需要事件级重放时传入，否则 memo 自动生成。",
+                "dedupe_key": "同一 turn 内同类型事件的轻量防重键；外部传入优先，否则 adapter 按事件类型生成默认值。",
             },
             "shutdown_contract": {
                 "default": "只读 inspect_shutdown_flush，不主动抢 worker 任务。",
@@ -871,6 +875,8 @@ class MemoHostAdapter:
         turn_id: str | None = None,
         run_id: str | None = None,
         request_id: str | None = None,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
         recall_limit: int = 5,
     ) -> HostTurnContext:
         """模型调用前钩子：先 capture 用户输入，再 recall 并生成模型输入。
@@ -895,7 +901,8 @@ class MemoHostAdapter:
                 turn_id=resolved_turn_id,
                 run_id=resolved_run_id,
                 request_id=request_id,
-                dedupe_key=f"user_input:{resolved_turn_id}",
+                dedupe_key=dedupe_key or f"user_input:{resolved_turn_id}",
+                event_id=event_id,
             )
         elif user_mode == "audit":
             user_record = await self._audit_event(
@@ -908,26 +915,29 @@ class MemoHostAdapter:
                 turn_id=resolved_turn_id,
                 run_id=resolved_run_id,
                 request_id=request_id,
-                dedupe_key=f"user_input:{resolved_turn_id}",
+                dedupe_key=dedupe_key or f"user_input:{resolved_turn_id}",
                 content_text=user_input,
                 content_json={"attachment_refs": attachment_refs or []},
             )
         else:
             user_record = self._skipped_record(event_type="user_message", hook_name="user_message")
+        captured_event = getattr(user_record, "event", None)
+        effective_turn_id = getattr(captured_event, "turn_id", None) or resolved_turn_id
+        effective_run_id = getattr(captured_event, "run_id", None) or resolved_run_id
         recall_result = await self.memo_service.recall(
             session_id=session_id,
             user_id=user_id,
             query=user_input,
             limit=recall_limit,
-            turn_id=resolved_turn_id,
-            run_id=resolved_run_id,
+            turn_id=effective_turn_id,
+            run_id=effective_run_id,
         )
         return HostTurnContext(
             session_id=session_id,
             user_id=user_id,
             user_input=user_input,
-            turn_id=resolved_turn_id,
-            run_id=resolved_run_id,
+            turn_id=effective_turn_id,
+            run_id=effective_run_id,
             model_input=recall_result.model_input,
             recall_result=recall_result,
             user_record=user_record,
@@ -940,6 +950,8 @@ class MemoHostAdapter:
         assistant_output: str,
         status: str = "done",
         request_id: str | None = None,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
     ) -> CaptureRecord:
         """模型调用后钩子：捕获 assistant 最终输出并推进后续沉淀调度。"""
 
@@ -952,7 +964,8 @@ class MemoHostAdapter:
                 turn_id=context.turn_id,
                 run_id=context.run_id,
                 request_id=request_id,
-                dedupe_key=f"assistant_final:{context.turn_id}",
+                dedupe_key=dedupe_key or f"assistant_final:{context.turn_id}",
+                event_id=event_id,
                 status=status,
             )
         elif assistant_mode == "audit":
@@ -966,7 +979,7 @@ class MemoHostAdapter:
                 turn_id=context.turn_id,
                 run_id=context.run_id,
                 request_id=request_id,
-                dedupe_key=f"assistant_final:{context.turn_id}",
+                dedupe_key=dedupe_key or f"assistant_final:{context.turn_id}",
                 content_text=assistant_output,
                 content_json={"original_status": status},
             )
@@ -988,6 +1001,8 @@ class MemoHostAdapter:
         payload: dict[str, Any],
         tool_run_id: str | None = None,
         request_id: str | None = None,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
     ) -> CaptureRecord:
         """工具调用前钩子：记录工具名和参数摘要。
 
@@ -1009,7 +1024,8 @@ class MemoHostAdapter:
                 turn_id=context.turn_id,
                 run_id=context.run_id,
                 request_id=request_id,
-                dedupe_key=f"tool_call:{resolved_tool_run_id}",
+                dedupe_key=dedupe_key or f"tool_call:{resolved_tool_run_id}",
+                event_id=event_id,
                 content_text=f"tool_call:{tool_name}",
                 content_json={"tool_name": tool_name, "payload": payload},
             )
@@ -1021,7 +1037,8 @@ class MemoHostAdapter:
             turn_id=context.turn_id,
             run_id=context.run_id,
             request_id=request_id,
-            dedupe_key=f"tool_call:{resolved_tool_run_id}",
+            dedupe_key=dedupe_key or f"tool_call:{resolved_tool_run_id}",
+            event_id=event_id,
         )
 
     async def on_tool_result(
@@ -1032,6 +1049,8 @@ class MemoHostAdapter:
         payload: dict[str, Any],
         tool_run_id: str | None = None,
         request_id: str | None = None,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
         status: str = "done",
     ) -> CaptureRecord:
         """工具返回后钩子：记录工具结果，必要时由 kernel 做短期 offload。"""
@@ -1051,7 +1070,8 @@ class MemoHostAdapter:
                 turn_id=context.turn_id,
                 run_id=context.run_id,
                 request_id=request_id,
-                dedupe_key=f"tool_result:{resolved_tool_run_id}",
+                dedupe_key=dedupe_key or f"tool_result:{resolved_tool_run_id}",
+                event_id=event_id,
                 content_text=f"tool_result:{tool_name}",
                 content_json={"tool_name": tool_name, "payload": payload, "original_status": status},
             )
@@ -1063,7 +1083,8 @@ class MemoHostAdapter:
             turn_id=context.turn_id,
             run_id=context.run_id,
             request_id=request_id,
-            dedupe_key=f"tool_result:{resolved_tool_run_id}",
+            dedupe_key=dedupe_key or f"tool_result:{resolved_tool_run_id}",
+            event_id=event_id,
             status=status,
         )
 
@@ -1077,6 +1098,8 @@ class MemoHostAdapter:
         run_id: str | None = None,
         stage: str = "agent",
         request_id: str | None = None,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
         content_json: dict[str, Any] | None = None,
     ) -> CaptureRecord:
         """宿主异常钩子：把 recall/model/tool/capture 等阶段错误写入事件流。"""
@@ -1096,7 +1119,8 @@ class MemoHostAdapter:
                 turn_id=turn_id,
                 run_id=run_id,
                 request_id=request_id,
-                dedupe_key=f"agent_error:{turn_id or 'no_turn'}:{stage}",
+                dedupe_key=dedupe_key or f"agent_error:{turn_id or 'no_turn'}:{stage}",
+                event_id=event_id,
                 content_text=error_message,
                 content_json=resolved_content_json,
                 error_message=error_message,
@@ -1109,7 +1133,8 @@ class MemoHostAdapter:
             run_id=run_id,
             request_id=request_id,
             actor="memo_host_adapter",
-            dedupe_key=f"agent_error:{turn_id or 'no_turn'}:{stage}",
+            dedupe_key=dedupe_key or f"agent_error:{turn_id or 'no_turn'}:{stage}",
+            event_id=event_id,
             content_json=resolved_content_json,
         )
 
