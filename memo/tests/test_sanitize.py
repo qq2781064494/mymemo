@@ -26,13 +26,16 @@ def test_sanitize_capture_masks_secret_and_marks_long_text():
 
 
 def test_sanitize_capture_uses_masked_length_for_summary_threshold():
-    # 原文超过阈值，但脱敏后不足阈值时不应生成长文本标记。
-    raw = "x" * 3980 + " api_key=sk-1234567890abcdef"
+    # 按脱敏后缀的实际长度计算填充，使清洗后的正文恰好达到阈值。
+    masked_suffix = " api_key=***MASKED***"
+    padding = "x" * (4000 - len(masked_suffix))
+    raw = padding + " api_key=sk-1234567890abcdef"
     result = sanitize_capture_content(content_text=raw)
 
     assert len(raw) > 4000
     assert result.original_length == len(raw)
-    assert result.content_text == "x" * 3980 + " api_key=***MASKED***"
+    assert result.content_text == padding + masked_suffix
+    assert len(result.content_text) == 4000
     assert len(result.content_text) <= 4000
     assert result.content_json is None
     assert result.was_clipped is False
