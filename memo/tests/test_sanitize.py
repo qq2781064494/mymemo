@@ -25,6 +25,19 @@ def test_sanitize_capture_masks_secret_and_marks_long_text():
     assert result.content_json["long_text_meta"]["original_length"] == len(result.content_text)
 
 
+def test_sanitize_capture_uses_masked_length_for_summary_threshold():
+    # 原文超过阈值，但脱敏后不足阈值时不应生成长文本标记。
+    raw = "x" * 3980 + " api_key=sk-1234567890abcdef"
+    result = sanitize_capture_content(content_text=raw)
+
+    assert len(raw) > 4000
+    assert result.original_length == len(raw)
+    assert result.content_text == "x" * 3980 + " api_key=***MASKED***"
+    assert len(result.content_text) <= 4000
+    assert result.content_json is None
+    assert result.was_clipped is False
+
+
 def test_sanitize_capture_preserves_original_length_for_short_text():
     # 普通文本脱敏后长度可能变化，原始长度仍应反映输入。
     raw = "你好 api_key=sk-1234567890abcdef"
