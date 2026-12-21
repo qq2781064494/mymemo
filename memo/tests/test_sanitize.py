@@ -18,3 +18,44 @@ def test_sanitize_capture_masks_secret_and_marks_long_text():
     # long_text_meta 是后续 pipeline 判断要不要做长文本总结的关键开关。
     assert result.content_json["long_text_meta"]["needs_summary"] is True
     assert result.was_clipped is True
+    # 原始长度按输入统计，摘要元信息仍按脱敏后的完整正文统计。
+    assert result.original_length == len(raw) == 5028
+    assert result.content_text == "***MASKED***\n" + ("x" * 5000)
+    assert result.content_json["long_text_meta"]["original_length"] == len(result.content_text)
+
+
+def test_sanitize_capture_preserves_original_length_for_short_text():
+    # 普通文本脱敏后长度可能变化，原始长度仍应反映输入。
+    raw = "你好 api_key=sk-1234567890abcdef"
+    result = sanitize_capture_content(content_text=raw)
+
+    assert result.original_length == len(raw)
+    assert result.content_text == "你好 ***MASKED***"
+    assert result.content_json is None
+    assert result.was_clipped is False
+
+
+def test_sanitize_capture_empty_text_and_missing_text():
+    # 空字符串和未提供文本都没有原始文本长度。
+    empty = sanitize_capture_content(content_text="")
+    missing = sanitize_capture_content()
+
+    assert empty.original_length == 0
+    assert empty.content_text == ""
+    assert empty.content_json is None
+    assert empty.was_clipped is False
+    assert missing.original_length == 0
+    assert missing.content_text is None
+    assert missing.content_json is None
+    assert missing.was_clipped is False
+
+
+def test_sanitize_capture_json_only_keeps_masked_text_mirror():
+    # 仅传结构化数据时，文本镜像不计入原始输入长度。
+    data = {"message": "api_key=sk-1234567890abcdef", "label": "你好"}
+    result = sanitize_capture_content(content_json=data)
+
+    assert result.original_length == 0
+    assert result.content_json == data
+    assert result.content_text == '{"message": "***MASKED***", "label": "你好"}'
+    assert result.was_clipped is False

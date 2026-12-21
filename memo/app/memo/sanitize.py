@@ -59,6 +59,8 @@ def sanitize_capture_content(
     content_json: dict[str, Any] | list[Any] | None = None,
 ) -> SanitizedCapture:
     """把外部传入正文统一清洗为可安全落库的文本与 JSON。"""
+    # 原始长度只统计调用方传入的文本，不包含脱敏结果或结构化数据镜像。
+    original_length = len(content_text) if content_text is not None else 0
     next_text = content_text
     next_json: dict[str, Any] | None
 
@@ -91,7 +93,6 @@ def sanitize_capture_content(
         if long_text_meta:
             next_json = {**next_json, "long_text_meta": long_text_meta}
 
-    original_length = len(next_text or "")
     # was_clipped 在这里不是“正文被截断”，而是“已命中长文本标记，需要后续摘要链”。
     # 这里的 was_clipped 实际表示“已标记为长文本，需要后续摘要处理”，并非真的裁剪过正文。
     needs_summary = bool(next_json and isinstance(next_json, dict) and next_json.get("long_text_meta"))
