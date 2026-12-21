@@ -42,6 +42,73 @@ def test_pipeline_warmup_schedule_snapshot_is_readable():
     assert "l1_idle_timeout_seconds" in warmup
 
 
+@pytest.mark.parametrize(
+    ("count", "mode", "remaining", "threshold_name"),
+    [
+        (3, "warmup", 1, "WARMUP_L2_MEMORY_THRESHOLD"),
+        (4, "warmup", 0, "WARMUP_L2_MEMORY_THRESHOLD"),
+        (5, "steady", 0, "L2_MEMORY_THRESHOLD"),
+    ],
+)
+def test_pipeline_snapshots_match_for_dict_and_object(count, mode, remaining, threshold_name, monkeypatch):
+    """字典与对象在预热边界两侧应给出一致的诊断和调度。"""
+    # 固定验收边界，避免外部配置影响回归用例。
+    monkeypatch.setattr(pipeline_module, "PIPELINE_WARMUP_TURN_LIMIT", 4)
+    states = ({"conversation_count": count}, SimpleNamespace(conversation_count=count))
+    schedules = [pipeline_module.build_pipeline_schedule_snapshot(state) for state in states]
+    stages = [pipeline_module.build_pipeline_stage_snapshot(state) for state in states]
+    threshold = getattr(pipeline_module, threshold_name)
+
+    # 同一轮次的调度、阶段与进度均应与输入表示方式无关。
+    assert schedules[0] == schedules[1]
+    assert stages[0] == stages[1]
+    for schedule, stage in zip(schedules, stages):
+        assert schedule["mode"] == stage["mode"] == mode
+        assert schedule["conversation_count"] == stage["progress"]["conversation_count"] == count
+        assert schedule["warmup_remaining_turns"] == remaining
+        assert schedule["l2_memory_threshold"] == threshold
+        assert schedule["next_thresholds"]["l2_effective_memories"] == threshold
+        assert {
+            "mode", "conversation_count", "warmup_turn_limit", "warmup_remaining_turns",
+            "l2_memory_threshold", "steady_l2_memory_threshold", "warmup_l2_memory_threshold",
+            "next_thresholds", "explanation",
+        } <= schedule.keys()
+        assert {
+            "has_state", "needs_attention", "mode", "checkpoint", "progress", "stages",
+            "next_actions", "retry_actions", "last_failure",
+        } <= stage.keys()
+
+
+def test_pipeline_stage_snapshot_preserves_explicit_schedule_and_empty_state(monkeypatch):
+    """显式策略的两种调用方式和无状态返回行为保持兼容。"""
+    # 显式策略优先于根据轮次生成的默认策略。
+    monkeypatch.setattr(pipeline_module, "PIPELINE_WARMUP_TURN_LIMIT", 4)
+    state = {"conversation_count": 5}
+    schedule = {"mode": "warmup"}
+    positional = pipeline_module.build_pipeline_stage_snapshot(state, schedule)
+    keyword = pipeline_module.build_pipeline_stage_snapshot(state, schedule_snapshot=schedule)
+    assert positional == keyword
+    assert positional["mode"] == "warmup"
+    assert positional["progress"]["conversation_count"] == 5
+
+    # 无状态时仍保留完整结构和三层等待原因。
+    for snapshot, mode in (
+        (pipeline_module.build_pipeline_stage_snapshot(None), "warmup"),
+        (pipeline_module.build_pipeline_stage_snapshot(None, schedule_snapshot={"mode": "steady"}), "steady"),
+    ):
+        assert {
+            "has_state", "needs_attention", "mode", "checkpoint", "progress", "stages",
+            "next_actions", "retry_actions", "last_failure",
+        } <= snapshot.keys()
+        assert snapshot["mode"] == mode
+        assert snapshot["has_state"] is False
+        assert snapshot["progress"]["conversation_count"] == 0
+        assert snapshot["progress"]["pending_conversation_count"] == 0
+        for name in ("l1", "l2", "l3"):
+            assert snapshot["stages"][name]["status"] == "waiting"
+            assert snapshot["stages"][name]["reason"] == "no_pipeline_state"
+
+
 def test_build_pipeline_stage_snapshot_explains_ready_and_failed_stages():
     """状态机摘要应直接说明 L1/L2/L3 各自卡在哪一步。"""
     summary = pipeline_module.build_pipeline_stage_snapshot(

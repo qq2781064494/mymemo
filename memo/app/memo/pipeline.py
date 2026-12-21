@@ -91,7 +91,8 @@ def build_pipeline_schedule_snapshot(state: object | None) -> dict[str, object]:
     3. 根据 warmup / steady 模式给出 L1/L2/L3 当前阈值。
     4. 返回面向人类的 explanation，供 demo、CLI、诊断包直接展示。
     """
-    conversation_count = getattr(state, "conversation_count", 0) if state is not None else 0
+    # 与阶段快照统一读取字典和对象，避免轮次与调度模式不一致。
+    conversation_count = _state_get(state, "conversation_count", 0)
     warmup = is_warmup_turn(conversation_count)
     idle_timeout_seconds = max(0, get_settings().PIPELINE_L1_IDLE_TIMEOUT_SECONDS)
     warmup_remaining_turns = max(0, PIPELINE_WARMUP_TURN_LIMIT - int(conversation_count or 0))
