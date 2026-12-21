@@ -20,7 +20,8 @@ def test_sanitize_capture_masks_secret_and_marks_long_text():
     assert result.was_clipped is True
     # 原始长度按输入统计，摘要元信息仍按脱敏后的完整正文统计。
     assert result.original_length == len(raw) == 5028
-    assert result.content_text == "***MASKED***\n" + ("x" * 5000)
+    # 先遮罩 sk- 密钥，保留 api_key= 前缀。
+    assert result.content_text == "api_key=***MASKED***\n" + ("x" * 5000)
     assert result.content_json["long_text_meta"]["original_length"] == len(result.content_text)
 
 
@@ -30,7 +31,8 @@ def test_sanitize_capture_preserves_original_length_for_short_text():
     result = sanitize_capture_content(content_text=raw)
 
     assert result.original_length == len(raw)
-    assert result.content_text == "你好 ***MASKED***"
+    # 密钥遮罩后仍保留输入中的字段前缀。
+    assert result.content_text == "你好 api_key=***MASKED***"
     assert result.content_json is None
     assert result.was_clipped is False
 
@@ -57,5 +59,6 @@ def test_sanitize_capture_json_only_keeps_masked_text_mirror():
 
     assert result.original_length == 0
     assert result.content_json == data
-    assert result.content_text == '{"message": "***MASKED***", "label": "你好"}'
+    # 结构化数据的文本镜像同样保留字段前缀。
+    assert result.content_text == '{"message": "api_key=***MASKED***", "label": "你好"}'
     assert result.was_clipped is False
